@@ -1,0 +1,14 @@
+[project]
+name = "algo-control-backend"
+version = "2.1.0"
+description = "FastAPI backend for Algo Control - Personal Algorithmic Trading Control Panel"
+requires-python = ">=3.10"
+
+[project.scripts]
+start = "uvicorn app.main:app --reload --host 0.0.0.0 --port 8000"
+
+[tool.ruff]
+line-length = 100
+
+[tool.black]
+line-length = 100
