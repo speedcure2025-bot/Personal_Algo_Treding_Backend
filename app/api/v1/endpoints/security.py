@@ -1,6 +1,8 @@
 """Account security endpoints."""
 
-from fastapi import APIRouter, Depends
+from typing import Optional
+
+from fastapi import APIRouter, Cookie, Depends
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_user
@@ -25,11 +27,13 @@ from app.api.v1.schemas.security import (
     SimulateSessionExpiryResponse,
     LogoutRequest,
     LogoutResponse,
-    ErrorResponse,
 )
+from app.core.config import settings
 from app.services.security_service import SecurityService
 
 router = APIRouter()
+
+SESSION_COOKIE = "algocontrol_session"
 
 
 def get_security_service(db: Session = Depends(get_db)) -> SecurityService:
@@ -38,11 +42,12 @@ def get_security_service(db: Session = Depends(get_db)) -> SecurityService:
 
 @router.get("/overview", response_model=dict, tags=["security"])
 def get_security_overview(
+    current_session_id: Optional[str] = Cookie(None, alias=SESSION_COOKIE),
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Get security overview."""
-    return security_service.get_security_overview(current_user.id)
+    """Get security overview for the current user."""
+    return security_service.get_security_overview(current_user.id, current_session_id)
 
 
 @router.post("/change-password", response_model=ChangePasswordResponse, tags=["security"])
@@ -51,8 +56,8 @@ def change_password(
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Change password."""
-    return security_service.change_password(request.session_id, request.current_password, request.new_password)
+    """Change password (authenticated via session cookie / Bearer)."""
+    return security_service.change_password(current_user.id, request.current_password, request.new_password)
 
 
 @router.post("/mfa/begin-setup", response_model=BeginMfaSetupResponse, tags=["security"])
@@ -61,8 +66,8 @@ def begin_mfa_setup(
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Begin MFA setup."""
-    return security_service.begin_mfa_setup(request.session_id)
+    """Begin MFA setup — generates a fresh TOTP secret."""
+    return security_service.begin_mfa_setup(current_user.id)
 
 
 @router.post("/mfa/confirm-setup", response_model=ConfirmMfaSetupResponse, tags=["security"])
@@ -71,8 +76,8 @@ def confirm_mfa_setup(
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Confirm MFA setup."""
-    return security_service.confirm_mfa_setup(request.session_id, request.code)
+    """Confirm MFA setup with a TOTP code; issues 10 recovery codes."""
+    return security_service.confirm_mfa_setup(current_user.id, request.code)
 
 
 @router.post("/mfa/disable", response_model=DisableMfaResponse, tags=["security"])
@@ -81,8 +86,8 @@ def disable_mfa(
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Disable MFA."""
-    return security_service.disable_mfa(request.session_id)
+    """Disable MFA and destroy the secret + recovery codes."""
+    return security_service.disable_mfa(current_user.id)
 
 
 @router.post("/recovery-codes/regenerate", response_model=RegenerateRecoveryCodesResponse, tags=["security"])
@@ -91,8 +96,8 @@ def regenerate_recovery_codes(
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Regenerate recovery codes."""
-    return security_service.regenerate_recovery_codes(request.session_id)
+    """Regenerate the 10 single-use recovery codes (MFA required)."""
+    return security_service.regenerate_recovery_codes(current_user.id)
 
 
 @router.get("/recovery-codes/reveal", response_model=RevealRecoveryCodesResponse, tags=["security"])
@@ -100,27 +105,38 @@ def reveal_recovery_codes(
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Reveal recovery codes (demo only)."""
+    """Reveal unused recovery codes — development/demo environments only."""
+    if settings.ENVIRONMENT == "production":
+        return {
+            "ok": False,
+            "code": "NOT_AVAILABLE",
+            "message": "Recovery codes cannot be re-revealed. Regenerate them if needed.",
+        }
     return security_service.reveal_recovery_codes(current_user.id)
+
+
+# NOTE: /sessions/others MUST be registered BEFORE the parameterized
+# /sessions/{target_session_id} route, otherwise FastAPI matches "others"
+# as a target_session_id path parameter.
+@router.delete("/sessions/others", response_model=RevokeOtherSessionsResponse, tags=["security"])
+def revoke_other_sessions(
+    current_session_id: Optional[str] = Cookie(None, alias=SESSION_COOKIE),
+    security_service: SecurityService = Depends(get_security_service),
+    current_user=Depends(get_current_user),
+):
+    """Revoke all the user's sessions except the requesting one."""
+    return security_service.revoke_other_sessions(current_user.id, current_session_id)
 
 
 @router.delete("/sessions/{target_session_id}", response_model=RevokeSessionResponse, tags=["security"])
 def revoke_session(
     target_session_id: str,
+    current_session_id: Optional[str] = Cookie(None, alias=SESSION_COOKIE),
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Revoke a session."""
-    return security_service.revoke_session(current_user.id, target_session_id)
-
-
-@router.delete("/sessions/others", response_model=RevokeOtherSessionsResponse, tags=["security"])
-def revoke_other_sessions(
-    security_service: SecurityService = Depends(get_security_service),
-    current_user=Depends(get_current_user),
-):
-    """Revoke all other sessions."""
-    return security_service.revoke_other_sessions(current_user.id)
+    """Revoke a session owned by the current user."""
+    return security_service.revoke_session(current_user.id, target_session_id, current_session_id)
 
 
 @router.get("/activity-timeline", response_model=dict, tags=["security"])
@@ -128,7 +144,7 @@ def get_activity_timeline(
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Get activity timeline."""
+    """Get the security activity timeline (canonical endpoint)."""
     return security_service.get_activity_timeline()
 
 
@@ -138,7 +154,9 @@ def simulate_session_expiry(
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Demo: simulate session expiry."""
+    """Demo: force-expire a session (development only)."""
+    if settings.ENVIRONMENT == "production":
+        return {"ok": False, "code": "NOT_AVAILABLE", "message": "Demo controls disabled in production."}
     return security_service.simulate_session_expiry(request.session_id)
 
 
@@ -148,5 +166,5 @@ def logout(
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Logout from security settings."""
+    """Logout from security settings (delegates to the session removal)."""
     return security_service.logout(request.session_id)

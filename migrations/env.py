@@ -13,6 +13,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.core.config import settings
 from app.db.base import Base
 
+# Import all models so Base.metadata reflects every table
+import app.models  # noqa: F401, E402
+
 config = context.config
 
 if config.config_file_name is not None:

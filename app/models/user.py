@@ -16,6 +16,7 @@ class User(Base):
     display_name = Column(String, nullable=True)
     initials = Column(String, nullable=True)
     mfa_enabled = Column(Boolean, default=False, nullable=False)
+    totp_secret = Column(String, nullable=True)  # base32 TOTP secret (set during MFA setup)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     password_updated_at = Column(DateTime(timezone=True), nullable=True)

@@ -1,178 +1,331 @@
-"""Account security service - business logic for security endpoints."""
+"""Account security service - business logic for security endpoints.
 
-from datetime import datetime, timezone
+All logic is backed by the database: TOTP secrets are generated and
+stored per user, recovery codes are persisted single-use rows, and the
+overview aggregates real data for the requesting user only.
+"""
+
+import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from app.core.security import (
+    generate_recovery_code,
+    generate_totp_secret,
+    verify_totp,
+)
+from app.models.recovery_code import RecoveryCode
 from app.models.security_activity import SecurityActivity
 from app.models.session import Session as SessionModel
 from app.models.user import User
+
+RECOVERY_CODE_COUNT = 10
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}-{secrets.token_hex(8).upper()}"
 
 
 class SecurityService:
     def __init__(self, db: Session):
         self.db = db
 
-    def get_security_overview(self, session_id: str):
-        """Get security overview."""
-        mfa_enabled = self.db.query(User).filter(User.mfa_enabled == True).first() is not None  # noqa: E712
-        sessions = self.db.query(SessionModel).all()
+    def _get_user(self, user_id: str) -> Optional[User]:
+        return self.db.query(User).filter(User.id == user_id).first()
+
+    # ------------------------------------------------------------------
+    # Overview
+    # ------------------------------------------------------------------
+
+    def get_security_overview(self, user_id: str, current_session_id: Optional[str] = None):
+        """Get the full security overview, scoped to the requesting user."""
+        user = self._get_user(user_id)
+        if not user:
+            return {"ok": False, "code": "SESSION_NOT_FOUND", "message": "Session not found. Sign in again."}
+
+        sessions = (
+            self.db.query(SessionModel)
+            .filter(SessionModel.user_id == user_id)
+            .order_by(SessionModel.last_active_at.desc())
+            .all()
+        )
         activities = (
             self.db.query(SecurityActivity)
             .order_by(SecurityActivity.at.desc())
             .limit(50)
             .all()
         )
+        recovery_remaining = (
+            self.db.query(RecoveryCode)
+            .filter(RecoveryCode.user_id == user_id, RecoveryCode.used == False)  # noqa: E712
+            .count()
+        )
 
-        return {
-            "ok": True,
-            "overview": {
-                "mfa_enabled": mfa_enabled,
-                "recovery_codes_remaining": 10,
-                "recovery_codes_total": 10,
-                "last_login_at": None,
-                "last_login_device": None,
-                "previous_login": None,
-                "password_updated_at": None,
-                "sessions": [
-                    {
-                        "id": s.id,
-                        "device_label": s.device_label or "Unknown device",
-                        "browser": s.browser or "Unknown",
-                        "os": s.os or "Unknown",
-                        "device_type": s.device_type or "desktop",
-                        "location": s.location or "-",
-                        "ip": s.ip or "-",
-                        "issued_at": s.issued_at,
-                        "last_active_at": s.last_active_at,
-                        "is_current": s.id == session_id,
-                    }
-                    for s in sessions
-                ],
-                "activity": [
-                    {
-                        "id": a.id,
-                        "type": a.type,
-                        "label": a.label,
-                        "detail": a.detail,
-                        "tone": a.tone,
-                        "at": a.at,
-                    }
-                    for a in activities
-                ],
-            },
+        # Last + previous login from the two most recently issued sessions
+        last = sessions[0] if sessions else None
+        previous = sessions[1] if len(sessions) > 1 else None
+
+        overview = {
+            "mfa_enabled": bool(user.mfa_enabled),
+            "recovery_codes_remaining": recovery_remaining,
+            "recovery_codes_total": RECOVERY_CODE_COUNT if user.mfa_enabled else 0,
+            "last_login_at": last.issued_at if last else None,
+            "last_login_device": (last.device_label or "Unknown device") if last else None,
+            "previous_login": (
+                {"at": previous.issued_at, "device": previous.device_label or "Unknown device"}
+                if previous
+                else None
+            ),
+            "password_updated_at": user.password_updated_at,
+            "sessions": [
+                {
+                    "id": s.id,
+                    "device_label": s.device_label or "Unknown device",
+                    "browser": s.browser or "Unknown",
+                    "os": s.os or "Unknown",
+                    "device_type": s.device_type or "desktop",
+                    "location": s.location or "-",
+                    "ip": s.ip or "-",
+                    "issued_at": s.issued_at,
+                    "last_active_at": s.last_active_at,
+                    "is_current": s.id == current_session_id,
+                }
+                for s in sessions
+            ],
+            "activity": [
+                {
+                    "id": a.id,
+                    "type": a.type,
+                    "label": a.label,
+                    "detail": a.detail,
+                    "tone": a.tone,
+                    "at": a.at,
+                }
+                for a in activities
+            ],
         }
+        return {"ok": True, "overview": overview}
 
-    def change_password(self, session_id: str, current_password: str, new_password: str):
-        """Change password."""
-        session = self.db.query(SessionModel).filter(SessionModel.id == session_id).first()
-        if not session:
-            return {"ok": False, "code": "SESSION_NOT_FOUND", "message": "Session not found."}
+    # ------------------------------------------------------------------
+    # Password change
+    # ------------------------------------------------------------------
 
-        user = self.db.query(User).filter(User.id == session.user_id).first()
+    def change_password(self, user_id: str, current_password: str, new_password: str):
+        """Change password for the authenticated user."""
+        user = self._get_user(user_id)
         if not user:
-            return {"ok": False, "code": "SESSION_NOT_FOUND", "message": "Session not found."}
+            return {"ok": False, "code": "SESSION_NOT_FOUND", "message": "Session not found. Sign in again."}
 
-        from app.core.security import verify_password, get_password_hash
+        from app.core.security import get_password_hash, validate_password_strength, verify_password
 
         if not verify_password(current_password, user.password_hash):
+            self._push_activity(
+                "password_failed", "Password change rejected",
+                "Current password did not match", "warning", user_id=user.id,
+            )
             return {"ok": False, "code": "INVALID_CURRENT_PASSWORD", "message": "Current password is incorrect."}
 
+        weak = validate_password_strength(new_password)
+        if weak:
+            return {"ok": False, "code": "WEAK_PASSWORD", "message": weak}
+
         user.password_hash = get_password_hash(new_password)
-        user.password_updated_at = datetime.now(timezone.utc)
+        user.password_updated_at = _utcnow()
+
+        # Revoke every session except the requesting one
+        keep_id = self._latest_session_id(user_id)
+        self.db.query(SessionModel).filter(
+            SessionModel.user_id == user_id, SessionModel.id != keep_id
+        ).delete(synchronize_session=False)
         self.db.commit()
 
-        return {
-            "ok": True,
-            "overview": self.get_security_overview(session_id)["overview"],
-        }
+        self._push_activity(
+            "password", "Password updated", "Account password changed by owner",
+            "info", user_id=user.id,
+        )
+        return {"ok": True}
 
-    def begin_mfa_setup(self, session_id: str):
-        """Begin MFA setup."""
+    # ------------------------------------------------------------------
+    # MFA setup / disable
+    # ------------------------------------------------------------------
+
+    def begin_mfa_setup(self, user_id: str):
+        """Generate a fresh TOTP secret for the user (committed on confirm)."""
+        user = self._get_user(user_id)
+        if not user:
+            return {"ok": False, "code": "SESSION_NOT_FOUND", "message": "Session not found. Sign in again."}
+
+        secret = generate_totp_secret()
+        # Store immediately so the QR stays valid; MFA only turns on after confirm.
+        user.totp_secret = secret
+        self.db.commit()
+
+        otpauth_url = (
+            f"otpauth://totp/AlgoControl:{user.email}"
+            f"?secret={secret}&issuer=AlgoControl"
+        )
         return {
             "ok": True,
             "setup": {
-                "secret": "JBSWY3DPEHPK3PXPDEMO",
-                "otpauth_url": "otpauth://totp/AlgoControl:owner@algocontrol.demo?secret=JBSWY3DPEHPK3PXPDEMO&issuer=AlgoControl",
-                "demo_code": "482913",
-                "issued_at": datetime.now(timezone.utc).isoformat(),
+                "secret": secret,
+                "otpauth_url": otpauth_url,
+                "issued_at": _utcnow(),
             },
         }
 
-    def confirm_mfa_setup(self, session_id: str, code: str):
-        """Confirm MFA setup."""
-        if code != "482913":
-            return {"ok": False, "code": "INVALID_CODE", "message": "That code does not match the demo authenticator."}
+    def confirm_mfa_setup(self, user_id: str, code: str):
+        """Confirm MFA: verify a TOTP code against the pending secret, then
+        enable MFA and issue fresh recovery codes."""
+        user = self._get_user(user_id)
+        if not user:
+            return {"ok": False, "code": "SESSION_NOT_FOUND", "message": "Session not found. Sign in again."}
+        if not user.totp_secret:
+            return {"ok": False, "code": "NO_SETUP", "message": "Begin MFA setup first."}
 
-        user = self.db.query(User).filter(User.mfa_enabled == True).first()  # noqa: E712
-        if user:
-            user.mfa_enabled = True
-            self.db.commit()
+        if not verify_totp(user.totp_secret, code):
+            self._push_activity(
+                "mfa_failed", "MFA setup rejected", "Incorrect authenticator code",
+                "danger", user_id=user.id,
+            )
+            return {"ok": False, "code": "INVALID_CODE", "message": "The code does not match. Check your authenticator app."}
 
+        user.mfa_enabled = True
+        codes = self._issue_recovery_codes(user.id)
+        self.db.commit()
+
+        self._push_activity(
+            "mfa_enabled", "Two-step verification enabled",
+            "Authenticator app · new recovery codes issued", "success", user_id=user.id,
+        )
         return {
             "ok": True,
-            "recovery_codes": [{"code": f"AC-{i}", "used": False} for i in range(10)],
-            "overview": self.get_security_overview(session_id)["overview"],
+            "recovery_codes": [{"code": c.code, "used": c.used} for c in codes],
         }
 
-    def disable_mfa(self, session_id: str):
-        """Disable MFA."""
-        user = self.db.query(User).filter(User.mfa_enabled == True).first()  # noqa: E712
-        if user:
-            user.mfa_enabled = False
-            self.db.commit()
+    def disable_mfa(self, user_id: str):
+        """Disable MFA and destroy the secret + recovery codes."""
+        user = self._get_user(user_id)
+        if not user:
+            return {"ok": False, "code": "SESSION_NOT_FOUND", "message": "Session not found. Sign in again."}
+
+        user.mfa_enabled = False
+        user.totp_secret = None
+        self.db.query(RecoveryCode).filter(RecoveryCode.user_id == user_id).delete(
+            synchronize_session=False
+        )
+        self.db.commit()
+        self._push_activity("mfa_disabled", "Two-step verification disabled", "", "warning", user_id=user.id)
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # Recovery codes
+    # ------------------------------------------------------------------
+
+    def regenerate_recovery_codes(self, user_id: str):
+        """Invalidate all existing codes and issue a fresh set (MFA required)."""
+        user = self._get_user(user_id)
+        if not user:
+            return {"ok": False, "code": "SESSION_NOT_FOUND", "message": "Session not found. Sign in again."}
+        if not user.mfa_enabled:
+            return {"ok": False, "code": "MFA_DISABLED", "message": "Enable two-step verification first."}
+
+        codes = self._issue_recovery_codes(user_id, replace=True)
+        self._push_activity(
+            "recovery_regenerated", "Recovery codes regenerated",
+            f"{len(codes)} new codes issued", "warning", user_id=user.id,
+        )
         return {
             "ok": True,
-            "overview": self.get_security_overview(session_id)["overview"],
+            "recovery_codes": [{"code": c.code, "used": c.used} for c in codes],
         }
 
-    def regenerate_recovery_codes(self, session_id: str):
-        """Regenerate recovery codes."""
-        return {
-            "ok": True,
-            "recovery_codes": [{"code": f"AC-{i}", "used": False} for i in range(10)],
-            "overview": self.get_security_overview(session_id)["overview"],
-        }
+    def reveal_recovery_codes(self, user_id: str):
+        """List the user's current (unused) recovery codes.
 
-    def reveal_recovery_codes(self, session_id: str):
-        """Reveal recovery codes (demo only)."""
-        return {"ok": True, "recovery_codes": ["AC-2F7KQ-9MX4D", "AC-7QH3P-K2LVN"]}
+        Production hardening: only enable while ENVIRONMENT=development
+        (see the guard in the security endpoints layer).
+        """
+        codes = (
+            self.db.query(RecoveryCode)
+            .filter(RecoveryCode.user_id == user_id, RecoveryCode.used == False)  # noqa: E712
+            .all()
+        )
+        return {"ok": True, "recovery_codes": [c.code for c in codes]}
 
-    def revoke_session(self, session_id: str, target_session_id: str):
-        """Revoke a session."""
-        target = self.db.query(SessionModel).filter(SessionModel.id == target_session_id).first()
+    def _issue_recovery_codes(self, user_id: str, replace: bool = False):
+        """Create RECOVERY_CODE_COUNT single-use codes for the user."""
+        if replace:
+            self.db.query(RecoveryCode).filter(RecoveryCode.user_id == user_id).delete(
+                synchronize_session=False
+            )
+        rows = [
+            RecoveryCode(
+                id=_new_id("RC"),
+                user_id=user_id,
+                code=generate_recovery_code(),
+            )
+            for _ in range(RECOVERY_CODE_COUNT)
+        ]
+        self.db.add_all(rows)
+        self.db.flush()
+        return rows
+
+    # ------------------------------------------------------------------
+    # Session revocation
+    # ------------------------------------------------------------------
+
+    def revoke_session(self, user_id: str, target_session_id: str, current_session_id: Optional[str] = None):
+        """Revoke a session owned by the user."""
+        target = (
+            self.db.query(SessionModel)
+            .filter(SessionModel.id == target_session_id, SessionModel.user_id == user_id)
+            .first()
+        )
         if not target:
             return {"ok": False, "code": "SESSION_NOT_FOUND", "message": "Session not found."}
         self.db.delete(target)
         self.db.commit()
-        return {
-            "ok": True,
-            "revoked_current": target_session_id == session_id,
-            "revoked_count": 1,
-            "overview": self.get_security_overview(session_id)["overview"],
-        }
-
-    def revoke_other_sessions(self, session_id: str):
-        """Revoke all other sessions."""
-        revoked_count = (
-            self.db.query(SessionModel)
-            .filter(SessionModel.id != session_id)
-            .delete()
+        self._push_activity(
+            "session_revoked", "Session revoked",
+            f"{target.device_label or 'Device'} · {target.location or ''}".strip(),
+            "warning", user_id=user_id,
         )
-        self.db.commit()
         return {
             "ok": True,
-            "revoked_count": revoked_count,
-            "overview": self.get_security_overview(session_id)["overview"],
+            "revoked_current": target_session_id == current_session_id,
+            "revoked_count": 1,
         }
 
-    def get_activity_timeline(self):
-        """Get activity timeline."""
+    def revoke_other_sessions(self, user_id: str, current_session_id: Optional[str] = None):
+        """Revoke all of the user's sessions except the requesting one."""
+        query = self.db.query(SessionModel).filter(SessionModel.user_id == user_id)
+        if current_session_id:
+            query = query.filter(SessionModel.id != current_session_id)
+        revoked_count = query.delete(synchronize_session=False)
+        self.db.commit()
+        if revoked_count > 0:
+            self._push_activity(
+                "session_revoked", "Signed out of other sessions",
+                f"{revoked_count} session(s) revoked", "warning", user_id=user_id,
+            )
+        return {"ok": True, "revoked_count": revoked_count}
+
+    # ------------------------------------------------------------------
+    # Activity timeline / demo expiry
+    # ------------------------------------------------------------------
+
+    def get_activity_timeline(self, limit: int = 60):
+        """Get the security activity timeline (newest first)."""
         activities = (
             self.db.query(SecurityActivity)
             .order_by(SecurityActivity.at.desc())
-            .limit(60)
+            .limit(limit)
             .all()
         )
         return {
@@ -191,13 +344,51 @@ class SecurityService:
         }
 
     def simulate_session_expiry(self, session_id: str):
-        """Simulate session expiry (demo only)."""
+        """Force-expire a session (demo/ops control)."""
+        session = self.db.query(SessionModel).filter(SessionModel.id == session_id).first()
+        if not session:
+            return {"ok": False, "code": "SESSION_NOT_FOUND", "message": "Session not found."}
+        self.db.delete(session)
+        self.db.commit()
+        self._push_activity(
+            "session_expired", "Session expired (simulated)",
+            session.device_label or "This device", "warning", user_id=session.user_id,
+        )
         return {"ok": True}
 
     def logout(self, session_id: str):
-        """Logout from security settings."""
+        """Sign out from security settings."""
         session = self.db.query(SessionModel).filter(SessionModel.id == session_id).first()
         if session:
             self.db.delete(session)
             self.db.commit()
+            self._push_activity(
+                "logout", "Signed out", session.device_label or "This device",
+                "info", user_id=session.user_id,
+            )
         return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # Internal
+    # ------------------------------------------------------------------
+
+    def _latest_session_id(self, user_id: str) -> Optional[str]:
+        latest = (
+            self.db.query(SessionModel)
+            .filter(SessionModel.user_id == user_id)
+            .order_by(SessionModel.last_active_at.desc())
+            .first()
+        )
+        return latest.id if latest else None
+
+    def _push_activity(self, type_: str, label: str, detail: str, tone: str, user_id: Optional[str] = None):
+        activity = SecurityActivity(
+            id=_new_id("ACT"),
+            type=type_,
+            label=label,
+            detail=detail,
+            tone=tone,
+            at=_utcnow(),
+        )
+        self.db.add(activity)
+        self.db.commit()

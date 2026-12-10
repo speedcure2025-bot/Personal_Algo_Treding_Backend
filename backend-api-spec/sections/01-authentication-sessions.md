@@ -4,14 +4,17 @@
 **Contract source:** `src/modules/auth/services/authService.js`, `mockAuthService.js`  
 **Frontend state:** `src/modules/auth/store/useAuthStore.js`  
 **Auth required:** No (these are the login/session endpoints themselves)  
-**Base URL (suggested):** `/api/v1/auth`
+**Base URL:** `/api/v1/auth`
 
 ---
 
-## 1.1 POST /auth/restore-session — Restore session on page load
+## 1.1 GET /auth/restore-session — Restore session on page load
+
+> **FIX:** Method changed from `POST` to `GET`. Restore-session reads existing state from a cookie/token — it creates nothing, so `GET` is correct.
+
 **Frontend caller:** `useAuthStore.bootstrap()` → `SessionBootstrap.jsx`, `RequireAuth.jsx`
 
-**Request payload:** `none` (reads `httpOnly` cookie / `sessionStorage` marker server-side)
+**Request payload:** `none` (reads `httpOnly` cookie server-side; no request body)
 
 **Response (200 OK):**
 ```json
@@ -50,6 +53,7 @@
 ---
 
 ## 1.2 POST /auth/login — Owner login
+
 **Frontend caller:** `LoginPage.jsx` → `useAuthStore.login({ email, password })`
 
 **Request payload:**
@@ -88,7 +92,7 @@
 {
   "ok": true,
   "stage": "authenticated",
-  "session": { "id": "SES-9003", "userId": "USR-0001", "email": "owner@algocontrol.demo", "issuedAt": "...", "expiresAt": "...", "idleExpiresAt": "...", "lastActiveAt": "...", "device": {...}, "location": "...", "ip": "..." },
+  "session": { "id": "SES-9003", "userId": "USR-0001", "email": "owner@algocontrol.demo", "issuedAt": "...", "expiresAt": "...", "idleExpiresAt": "...", "lastActiveAt": "...", "device": {}, "location": "...", "ip": "..." },
   "user": { "id": "USR-0001", "email": "owner@algocontrol.demo", "displayName": "Arjun Mehta", "initials": "AM", "mfaEnabled": true }
 }
 ```
@@ -101,6 +105,7 @@
 ---
 
 ## 1.3 POST /auth/verify-mfa — Verify MFA code
+
 **Frontend caller:** `MfaPage.jsx` → `useAuthStore.verifyMfa(code)`
 
 **Request payload:**
@@ -110,7 +115,7 @@
 
 **Response success (200 OK):**
 ```json
-{ "ok": true, "session": { "id": "SES-9004", ... }, "user": { "id": "USR-0001", ... } }
+{ "ok": true, "session": { "id": "SES-9004" }, "user": { "id": "USR-0001" } }
 ```
 
 **Response failure (401 Unauthorized):**
@@ -121,6 +126,7 @@
 ---
 
 ## 1.4 POST /auth/verify-recovery-code — MFA fallback via recovery code
+
 **Frontend caller:** `MfaPage.jsx` → `useAuthStore.verifyRecoveryCode(code)`
 
 **Request payload:**
@@ -130,7 +136,7 @@
 
 **Response success (200 OK):**
 ```json
-{ "ok": true, "session": { ... }, "user": { ... } }
+{ "ok": true, "session": {}, "user": {} }
 ```
 
 **Response failure (401 Unauthorized):**
@@ -141,6 +147,7 @@
 ---
 
 ## 1.5 POST /auth/resend-mfa — Resend MFA challenge
+
 **Frontend caller:** `MfaPage.jsx` → `useAuthStore.resendMfa()`
 
 **Request payload:**
@@ -161,6 +168,7 @@
 ---
 
 ## 1.6 POST /auth/cancel-challenge — Abort pending MFA challenge
+
 **Frontend caller:** `MfaPage.jsx` → `useAuthStore.cancelMfa()`
 
 **Request payload:**
@@ -176,6 +184,7 @@
 ---
 
 ## 1.7 POST /auth/request-password-reset — Request password reset link
+
 **Frontend caller:** `ForgotPasswordPage.jsx` → `useAuthStore.requestPasswordReset(email)`
 
 **Request payload:**
@@ -185,12 +194,13 @@
 
 **Response success (200 OK):** — always `ok: true` to prevent user enumeration
 ```json
-{ "ok": true, "message": "If an account exists for that email, a password reset link has been sent.", "demoToken": "RST-4101" }
+{ "ok": true, "message": "If an account exists for that email, a password reset link has been sent." }
 ```
 
 ---
 
 ## 1.8 POST /auth/validate-reset-token — Validate reset token
+
 **Frontend caller:** `ResetPasswordPage.jsx` → `useAuthStore.validateResetToken(token)`
 
 **Request payload:**
@@ -211,6 +221,7 @@
 ---
 
 ## 1.9 POST /auth/reset-password — Set new password via token
+
 **Frontend caller:** `ResetPasswordPage.jsx` → `useAuthStore.resetPassword({ token, newPassword })`
 
 **Request payload:**
@@ -230,27 +241,10 @@
 
 ---
 
-## 1.10 POST /auth/change-password — Authenticated password change
-**Frontend caller:** `ChangePasswordCard.jsx` → `useSecurityStore.changePassword(...)` → `authService.changePassword(...)`
+## 1.10 POST /auth/logout — Terminate current session
 
-**Request payload:**
-```json
-{ "sessionId": "SES-9004", "currentPassword": "AlgoControl#2026", "newPassword": "NewPass#2026" }
-```
+> **FIX:** `POST /auth/change-password` removed from this section. Password change is handled exclusively by `POST /security/change-password` (Section 3.2). The auth service `changePassword` method routes through the security service in the actual frontend call path.
 
-**Response success (200 OK):**
-```json
-{ "ok": true }
-```
-
-**Response failure (401/400):**
-```json
-{ "ok": false, "code": "SESSION_NOT_FOUND" | "INVALID_CURRENT_PASSWORD" | "WEAK_PASSWORD", "message": "Current password is incorrect." }
-```
-
----
-
-## 1.11 POST /auth/logout — Terminate current session
 **Frontend caller:** `useAuthStore.logout({ reason })`
 
 **Request payload:**
@@ -265,7 +259,8 @@
 
 ---
 
-## 1.12 POST /auth/expire-session — Server-initiated session expiry
+## 1.11 POST /auth/expire-session — Server-initiated session expiry
+
 **Frontend caller:** `useAuthStore.expireSession(reason)` → `authService.expireSession({ sessionId, reason })`
 
 **Request payload:**
@@ -281,8 +276,9 @@
 
 ---
 
-## 1.13 POST /auth/touch-session — Extend idle expiry on activity
-**Frontend caller:** `useAuthStore.touch()` (activity event listener) → `authService.touchSession({ sessionId })`
+## 1.12 POST /auth/touch-session — Extend idle expiry on user activity
+
+**Frontend caller:** `useAuthStore.touch()` (activity event listener: `pointerdown`, `keydown`, `scroll`, `touchstart`)
 
 **Request payload:**
 ```json
@@ -294,10 +290,13 @@
 { "ok": true }
 ```
 
+**Note:** The frontend throttles calls to this endpoint to once per 5 seconds (`SESSION_POLICY.activityThrottleMs = 5000`).
+
 ---
 
-## 1.14 GET /auth/session-policy — Get session TTL policy
-**Frontend caller:** `useAuthStore` internal (reads policy constants)
+## 1.13 GET /auth/session-policy — Get session TTL policy
+
+> **NOTE:** The frontend currently reads session policy constants locally from `authConstants.js` and does **not** make an HTTP call to this endpoint in Phase 1. This endpoint should be implemented for Phase 2 so the backend can dynamically configure session timeouts without a frontend deploy.
 
 **Request payload:** `none`
 
@@ -308,10 +307,13 @@
 
 ---
 
-## 1.15 GET /auth/sessions — List all owner sessions
-**Frontend caller:** `SecuritySettingsPage.jsx` (ActiveSessionsCard) → `authService.listSessions({ sessionId })`
+## 1.14 GET /auth/sessions — List all owner sessions
 
-**Request payload:** `none` (sessionId from cookie)
+> **NOTE:** In practice, session list data is consumed through `GET /security/overview` (Section 3.1), which bundles sessions inside the overview response. This standalone endpoint is provided for cases where only session data is needed without the full security overview.
+
+**Frontend caller:** `authService.listSessions({ sessionId })` (via `ActiveSessionsCard.jsx` through the security store)
+
+**Request payload:** `none` (session identity from `httpOnly` cookie)
 
 **Response success (200 OK):**
 ```json
@@ -328,18 +330,6 @@
       "issuedAt": "2026-12-03T10:00:00.000Z",
       "lastActiveAt": "2026-12-03T10:30:00.000Z",
       "isCurrent": true
-    },
-    {
-      "id": "SES-9001",
-      "deviceLabel": "Safari · macOS",
-      "browser": "Safari",
-      "os": "macOS",
-      "deviceType": "desktop",
-      "location": "Pune, IN",
-      "ip": "49.36.•••.••",
-      "issuedAt": "2026-12-02T12:00:00.000Z",
-      "lastActiveAt": "2026-12-02T12:30:00.000Z",
-      "isCurrent": false
     }
   ]
 }
@@ -347,10 +337,11 @@
 
 ---
 
-## 1.16 DELETE /auth/sessions/:targetSessionId — Revoke a session
-**Frontend caller:** `SecuritySettingsPage.jsx` → `authService.revokeSession({ sessionId, targetSessionId })`
+## 1.15 DELETE /auth/sessions/:targetSessionId — Revoke a specific session
 
-**Request payload:** `none` (sessionId, targetSessionId in URL/body)
+**Frontend caller:** `authService.revokeSession({ sessionId, targetSessionId })`
+
+**Request payload:** `none` (targetSessionId in URL path; current sessionId from cookie)
 
 **Response success (200 OK):**
 ```json
@@ -364,8 +355,9 @@
 
 ---
 
-## 1.17 DELETE /auth/sessions/others — Revoke all other sessions
-**Frontend caller:** `SecuritySettingsPage.jsx` → `authService.revokeOtherSessions({ sessionId })`
+## 1.16 DELETE /auth/sessions/others — Revoke all sessions except current
+
+**Frontend caller:** `authService.revokeOtherSessions({ sessionId })`
 
 **Request payload:**
 ```json
@@ -379,20 +371,28 @@
 
 ---
 
-## 1.18 GET /auth/last-login — Get last login metadata
-**Frontend caller:** `SecuritySettingsPage.jsx` (SecurityOverviewCards) → `authService.getLastLogin()`
+## 1.17 GET /auth/last-login — Get last login metadata
+
+**Frontend caller:** `authService.getLastLogin()` → `SecurityOverviewCards.jsx`
 
 **Request payload:** `none`
 
 **Response success (200 OK):**
 ```json
-{ "lastLoginAt": "2026-12-04T14:10:00.000Z", "lastLoginDevice": "Chrome · Windows", "previousLogin": { "at": "2026-12-03T09:00:00.000Z", "device": "Safari · macOS" } }
+{
+  "lastLoginAt": "2026-12-04T14:10:00.000Z",
+  "lastLoginDevice": "Chrome · Windows",
+  "previousLogin": { "at": "2026-12-03T09:00:00.000Z", "device": "Safari · macOS" }
+}
 ```
 
 ---
 
-## 1.19 GET /auth/security-activity — Get security activity events
-**Frontend caller:** `SecuritySettingsPage.jsx` (SecurityActivityTimeline) → `authService.getSecurityActivity()`
+## 1.18 GET /auth/security-activity — Get security activity events
+
+> **NOTE:** This endpoint and `GET /security/activity-timeline` (Section 3.10) return the same data. The canonical implementation belongs in Section 3 (`/security/activity-timeline`). This path is an alias for backward compatibility. Backend should implement one and redirect/alias the other.
+
+**Frontend caller:** `authService.getSecurityActivity()` → `SecurityActivityTimeline.jsx`
 
 **Request payload:** `none`
 
@@ -400,8 +400,7 @@
 ```json
 {
   "activity": [
-    { "id": "ACT-5001", "type": "login", "label": "Signed in", "detail": "Chrome · Windows · Bhubaneswar, IN", "tone": "success", "at": "2026-12-04T14:10:00.000Z" },
-    { "id": "ACT-5000", "type": "password_reset_requested", "label": "Password reset requested", "detail": "o*****@algocontrol.demo", "tone": "info", "at": "2026-12-03T20:00:00.000Z" }
+    { "id": "ACT-5001", "type": "login", "label": "Signed in", "detail": "Chrome · Windows · Bhubaneswar, IN", "tone": "success", "at": "2026-12-04T14:10:00.000Z" }
   ]
 }
 ```
@@ -409,24 +408,24 @@
 
 ---
 
-## 1.20 MFA state management (get/set)
-**Frontend caller:** `SecuritySettingsPage.jsx` (MfaCard)
+## 1.19 — MFA State Management
 
-| Endpoint | Method | Request payload | Response payload |
-|----------|--------|-----------------|------------------|
-| `GET /auth/mfa/state` | GET | `{ userId? }` | `{ mfaEnabled: boolean, recoveryCodesRemaining: number }` |
-| `POST /auth/mfa/enable` | POST | `{ enabled: boolean, userId? }` | `{ ok: true }` |
-| `GET /auth/recovery-codes` | GET | `none` | `{ codes: [{ code: string, used: boolean }] }` |
-| `POST /auth/recovery-codes/regenerate` | POST | `none` | `{ codes: string[] }` |
-| `GET /auth/password-updated-at` | GET | `{ userId? }` | `{ passwordUpdatedAt: string \| null }` |
+> **FIX:** The original single `POST /auth/mfa/enable` toggle endpoint is removed. MFA follows a multi-step flow. The correct endpoints are in Section 3 (`/security/mfa/begin-setup`, `/security/mfa/confirm-setup`, `/security/mfa/disable`). The endpoints below are read-only helpers only.
+
+| Endpoint | Method | Purpose | Response |
+|----------|--------|---------|----------|
+| `GET /auth/mfa/state` | GET | Get current MFA enabled state and remaining recovery code count | `{ mfaEnabled: boolean, recoveryCodesRemaining: number }` |
+| `GET /auth/password-updated-at` | GET | Get timestamp of last password change | `{ passwordUpdatedAt: string \| null }` |
+
+**Note:** Recovery code retrieval and regeneration are handled by `GET /security/recovery-codes/reveal` and `POST /security/recovery-codes/regenerate` in Section 3.
 
 ---
 
-## Shared types
+## Shared Types
 
 **Challenge:** `{ id, userId, maskedDestination, issuedAt, expiresAt, attemptsRemaining }` — never contains the actual code.
 
-**PublicUser:** `{ id, email, displayName, initials, mfaEnabled, createdAt, passwordUpdatedAt }` — never the password.
+**PublicUser:** `{ id, email, displayName, initials, mfaEnabled, createdAt, passwordUpdatedAt }` — never the password hash.
 
 **Session:** `{ id, userId, email, issuedAt, expiresAt, idleExpiresAt, lastActiveAt, device, location, ip, isDemoSeed? }`
 
@@ -436,7 +435,10 @@
 
 ---
 
-## Mock latency & notes
-- All mock auth methods simulate `latencyMs: 450` (configurable via `configureMockAuth`).
-- Credentials compared in plain text in Phase 1 — backend must verify server-side and never return passwords.
-- Session marker kept in `sessionStorage` only (non-secret demo); production must use `httpOnly`, `Secure`, `SameSite` cookies.
+## Implementation Notes
+
+- Credentials must be verified server-side with bcrypt (`passlib`); never return password hashes.
+- Production sessions must use `httpOnly`, `Secure`, `SameSite=Strict` cookies — not `sessionStorage`.
+- Absolute timeout: 8 hours (`28800000 ms`). Idle timeout: 30 minutes (`1800000 ms`).
+- Rate limit login attempts (recommend: 5 failures per 15 minutes per IP).
+- `POST /auth/change-password` has been removed from this section — use `POST /security/change-password` (Section 3.2).

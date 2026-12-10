@@ -1,17 +1,63 @@
 # Section 6 — Positions & Orders
 
 **Domain:** Order management & position lifecycle  
-**Contract source:** `src/store/useTradingStore.js` (actions), `src/services/riskValidationService.js` (order validation), `src/data/initialMockData.js` (seed data)  
-**Frontend state:** `useTradingStore.positions`, `useTradingStore.orders`, `useTradingStore.trades`, `useTradingStore.account`  
+**Contract source:** `src/store/useTradingStore.js`, `src/services/riskValidationService.js`  
+**Frontend state:** `useTradingStore.positions`, `useTradingStore.orders`, `useTradingStore.trades`  
 **Auth required:** Yes (owner session)  
-**Base URL (suggested):** `/api/v1/trading`
+**Base URLs:** `/api/v1/positions` and `/api/v1/orders`
+
+> **FIX:** Previous spec placed all endpoints under `/api/v1/trading/positions/...` and `/api/v1/trading/orders/...`. The backend `api.py` registers separate routers at `/positions` and `/orders`. All endpoint paths in this section now use those correct prefixes.
 
 ---
 
-## 6.1 POST /trading/positions/:positionId/square-off — Square off position
+## 6.1 GET /positions — List all open positions
+
+> **NEW ENDPOINT** — Added because `PositionsOrdersPage.jsx` and `PositionsTable.jsx` need to independently fetch and refresh the open positions list in Phase 2 (without reloading the full trading snapshot).
+
+**Frontend consumer:** `PositionsOrdersPage.jsx`, `PositionsTable.jsx`
+
+**Request payload:** `none`
+
+**Response success (200 OK):**
+```json
+{
+  "ok": true,
+  "positions": [
+    {
+      "id": "POS-101",
+      "symbol": "NIFTY 31DEC FUT",
+      "strategyId": "STRAT-01",
+      "side": "BUY",
+      "qty": 150,
+      "avgPrice": 24385.50,
+      "ltp": 24442.25,
+      "entryTime": "2026-12-04T10:32:48",
+      "tickSize": 0.05,
+      "volatility": 6.5,
+      "marginRate": 0.14
+    }
+  ],
+  "count": 4
+}
+```
+
+**Note:** `unrealizedPnl` is NOT included in the position response — it is computed client-side using `calculatePositionPnL(position)`: `BUY → (ltp − avgPrice) × qty`; `SELL → (avgPrice − ltp) × qty`. The client always has `avgPrice`, `ltp`, `qty`, and `side` to compute it. Do not add `unrealizedPnl` to the backend model or response as it creates inconsistency across endpoints.
+
+---
+
+## 6.2 POST /positions/:positionId/square-off — Square off a position
+
 **Frontend caller:** `PositionsTable.jsx` → `useTradingStore.squareOffPosition(positionId)` (confirmation-gated)
 
-**Request payload:** `none` (positionId in URL)
+**Request payload:** `none` (positionId in URL path)
+
+**Behavior (must execute atomically):**
+1. Find position by id; compute `realizedPnl`: `BUY → (ltp − avgPrice) × qty`; `SELL → (avgPrice − ltp) × qty`
+2. Create closing order: side = opposite, type = `MARKET`, qty = position qty, price = current ltp, status = `executed`
+3. Create completed trade: entry/exit times, prices, realized pnl
+4. Remove the position record
+5. Recompute `account.usedMargin`, `account.availableMargin`, `account.todayPnl`, strategy `todayPnl`
+6. Append INFO log entry
 
 **Response success (200 OK):**
 ```json
@@ -29,33 +75,92 @@
 }
 ```
 
-**Behavior:**
-1. Find position by id; compute `realizedPnl = calculatePositionPnL(pos)`
-2. Create closing order (`ORD-<seq>`): side = opposite of position, type `MARKET`, qty = position qty, price = position ltp, status `EXECUTED`
-3. Create completed trade (`TRD-<seq>`): entry/exit times/prices, pnl = realized
-4. Remove position; prepend closing order + trade to arrays
-5. Recompute derived state (account, strategies, intraday series)
-6. Log INFO event; push success toast
-
-**No-op:** if position not found.
+**Response failure (404 Not Found):**
+```json
+{ "ok": false, "code": "NOT_FOUND", "message": "Position not found." }
+```
 
 ---
 
-## 6.2 POST /trading/orders/:orderId/cancel — Cancel open order
-**Frontend caller:** `OrdersPanel.jsx` → `useTradingStore.cancelOpenOrder(orderId)`
+## 6.3 GET /orders — List all orders with optional status filter
 
-**Request payload:** `none` (orderId in URL)
+> **NEW ENDPOINT** — Added because `OrdersPanel.jsx` has four tabs (Open / Executed / Rejected / Cancelled) with live counts and needs to independently fetch orders by status in Phase 2.
+
+**Frontend consumer:** `OrdersPanel.jsx`
+
+**Request payload:** `none`
+
+**Query params (optional):**
+| Param | Type | Description |
+|-------|------|-------------|
+| `status` | string | Filter by order status: `open \| executed \| rejected \| cancelled` |
+| `strategyId` | string | Filter by strategy |
+| `symbol` | string | Filter by symbol |
+| `limit` | integer | Max results to return (default: 200) |
+| `offset` | integer | Pagination offset (default: 0) |
 
 **Response success (200 OK):**
 ```json
-{ "ok": true, "orderId": "ORD-9048", "status": "cancelled", "symbol": "NIFTY 31DEC FUT", "message": "Order ORD-9048 for NIFTY 31DEC FUT cancelled." }
+{
+  "ok": true,
+  "orders": [
+    {
+      "id": "ORD-9048",
+      "time": "2026-12-04T14:12:08",
+      "strategyId": "STRAT-01",
+      "symbol": "NIFTY 31DEC FUT",
+      "side": "SELL",
+      "type": "SL",
+      "qty": 150,
+      "price": 24340.00,
+      "status": "open",
+      "reason": null
+    }
+  ],
+  "count": 1,
+  "total": 48
+}
 ```
-
-**No-op:** if order not found or status !== `open`.
 
 ---
 
-## 6.3 POST /trading/orders — Place / submit simulated order
+## 6.4 POST /orders/:orderId/cancel — Cancel an open order
+
+> **FIX:** Endpoint path corrected from `POST /trading/orders/:orderId/cancel` to `POST /orders/:orderId/cancel`.
+
+**Frontend caller:** `OrdersPanel.jsx` → `useTradingStore.cancelOpenOrder(orderId)`
+
+**Request payload:** `none` (orderId in URL path)
+
+**No-op condition:** order not found or order status is not `"open"`.
+
+**Response success (200 OK):**
+```json
+{
+  "ok": true,
+  "orderId": "ORD-9048",
+  "status": "cancelled",
+  "symbol": "NIFTY 31DEC FUT",
+  "message": "Order ORD-9048 for NIFTY 31DEC FUT cancelled."
+}
+```
+
+**Response failure (404 Not Found):**
+```json
+{ "ok": false, "code": "NOT_FOUND", "message": "Order not found." }
+```
+
+**Response failure (409 Conflict):**
+```json
+{ "ok": false, "code": "NOT_CANCELLABLE", "message": "Only open orders can be cancelled." }
+```
+
+---
+
+## 6.5 POST /orders — Place / submit a new order
+
+> **FIX:** Endpoint path corrected from `POST /trading/orders` to `POST /orders`.
+
 **Frontend caller:** Order placement flow → `useTradingStore.submitSimulatedOrder({ strategyId, symbol, side, type, qty, price })`
 
 **Request payload:**
@@ -71,61 +176,66 @@
 ```
 *`side` ∈ `BUY | SELL`; `type` ∈ `MARKET | LIMIT` (default `LIMIT`)*
 
+**Validation rules (applied in order):**
+1. `qty` must be > 0 — else reject with reason `"Invalid order quantity"`
+2. `qty` must not exceed `riskSettings.maxOrderQty` — else reject with reason `"Qty limit"`
+3. If `type === MARKET` and current open positions count >= `riskSettings.maxOpenPositions` — else reject with reason `"Max open positions limit reached"`
+
 **Response success — MARKET executed (200 OK):**
 ```json
-{ "ok": true, "orderId": "ORD-9052", "status": "executed", "positionId": "POS-111", "message": "NIFTY 31DEC FUT BUY 150 qty executed at ₹24,300.00." }
+{
+  "ok": true,
+  "orderId": "ORD-9052",
+  "status": "executed",
+  "positionId": "POS-111",
+  "message": "NIFTY 31DEC FUT BUY 150 qty executed at ₹24,300.00."
+}
 ```
 
 **Response success — LIMIT placed as open (200 OK):**
 ```json
-{ "ok": true, "orderId": "ORD-9053", "status": "open", "message": "ORD-9053: NIFTY 31DEC FUT BUY 150 qty added to Open Orders." }
+{
+  "ok": true,
+  "orderId": "ORD-9053",
+  "status": "open",
+  "message": "ORD-9053: NIFTY 31DEC FUT BUY 150 qty added to Open Orders."
+}
 ```
 
-**Response failure — rejected (400 Bad Request):**
+**Response failure — rejected (200 OK with rejected status):**
 ```json
-{ "ok": false, "reason": "Qty limit", "orderId": "ORD-9054", "status": "rejected", "message": "NIFTY 31DEC FUT (650 qty) exceeded max order quantity (max 500)." }
+{
+  "ok": false,
+  "orderId": "ORD-9054",
+  "status": "rejected",
+  "reason": "Qty limit",
+  "message": "NIFTY 31DEC FUT (650 qty) exceeded max order quantity (max 500)."
+}
 ```
 ```json
-{ "ok": false, "reason": "Max open positions limit reached", "orderId": "ORD-9055", "status": "rejected", "message": "Cannot open new position: 6/6 positions open." }
+{
+  "ok": false,
+  "orderId": "ORD-9055",
+  "status": "rejected",
+  "reason": "Max open positions limit reached",
+  "message": "Cannot open new position: 6/6 positions open."
+}
 ```
 
-**Validation (`riskValidationService.validateOrder`):**
-1. Qty must be > 0; else `Invalid order quantity`
-2. Qty must not exceed `riskSettings.maxOrderQty`; else `Qty limit`
-3. If `type === MARKET` and positions count >= `maxOpenPositions`; else `Max open positions limit reached`
-
-**Sequence counters:** `orderSeq` starts 9050; `tradeSeq` 2410; `posSeq` 110
+**Note:** Rejected orders are still persisted to the order book with status `"rejected"` and the rejection reason. This matches the frontend behaviour which shows rejected orders in the Rejected tab.
 
 ---
 
-## Positions & Orders page (tabs)
-**Frontend caller:** `PositionsOrdersPage.jsx` (route `/positions-orders`)
+## Order & Position Statuses
 
-**Tabs:** `Open` / `Executed` / `Rejected` with live counts
+**Order statuses:** `open | executed | rejected | cancelled`
 
-**Consumes:** `positions`, `account`, `simulatedClockIso`
-
-**Capabilities:** live mark-to-market positions with confirmation-gated Square Off; order tabs filtered by status; open-order cancellation; rejection reasons displayed (`Qty limit`, RMS fault codes)
+**Rejection reasons:** `Qty limit`, `Invalid order quantity`, `Max open positions limit reached`, `RMS trigger sync timeout (ERR_RMS_408)`
 
 ---
 
-## Positions table
-**Frontend caller:** `PositionsTable.jsx`
+## Implementation Notes
 
-**Consumes:** `positions`, `strategies`, `squareOffPosition`
-
-**Displays:** symbol, side, qty, avg price, LTP, unrealized P&L, margin, strategy, entry time, square-off action
-
----
-
-## Orders panel
-**Frontend caller:** `OrdersPanel.jsx`
-
-**Consumes:** `orders`, `strategies`, `cancelOpenOrder`
-
-**Displays:** order id, time, strategy, symbol, side, type, qty, price, status, reason; cancel button for `OPEN` orders
-
----
-
-## Order statuses: `open | executed | rejected | cancelled`  
-**Rejection reasons observed:** `Qty limit`, `RMS trigger sync timeout (ERR_RMS_408)`, `Max open positions limit reached`
+- Square-off (6.2) must execute atomically: position deletion, order creation, trade creation, and account recalculation must all succeed or all roll back.
+- All order and position mutations must append a log entry to the audit log (Section 10).
+- The `unrealizedPnl` field must NOT be persisted on the `Position` model and must NOT appear in any position API response — compute it client-side only.

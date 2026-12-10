@@ -1,14 +1,15 @@
 # Section 9 — Dashboard & Market Overview
 
 **Domain:** Dashboard aggregation & market snapshot  
-**Contract source:** `src/store/useTradingStore.js`, `src/services/tradingDataProvider.js`, `src/data/initialMockData.js`  
-**Frontend state:** `useTradingStore.account`, `useTradingStore.positions`, `useTradingStore.strategies`, `useTradingStore.riskSettings`, `useTradingStore.logs`, `useTradingStore.intradaySeries`, `useTradingStore.simulatedClockIso`  
+**Contract source:** `src/store/useTradingStore.js`, `src/services/tradingDataProvider.js`  
+**Frontend state:** `useTradingStore.account`, `useTradingStore.positions`, `useTradingStore.strategies`, `useTradingStore.riskSettings`, `useTradingStore.logs`, `useTradingStore.intradaySeries`  
 **Auth required:** Yes (owner session)  
-**Base URL (suggested):** `/api/v1/dashboard`
+**Base URL:** `/api/v1/dashboard`
 
 ---
 
 ## 9.1 GET /dashboard/summary — Get dashboard account summary
+
 **Frontend caller:** `DashboardPage.jsx` → `useTradingStore.account`
 
 **Request payload:** `none`
@@ -33,13 +34,15 @@
 }
 ```
 
-**5 stat cards:** Capital, Used Margin, Available Margin, Today's P&L, Trading Mode  
-**Formatting:** INR (₹), 2 decimals, `en-IN`, `+`/`-` signs on P&L
+**Dashboard stat cards:** Capital, Used Margin, Available Margin, Today's P&L, Trading Mode
+
+**Formatting:** INR (₹), 2 decimal places, `en-IN` locale, explicit `+`/`-` prefix on P&L values.
 
 ---
 
 ## 9.2 GET /dashboard/intraday-pnl — Get intraday P&L series
-**Frontend caller:** `IntradayPnLChart.jsx` → `useTradingStore.intradaySeries`, `useTradingStore.account.todayPnl`
+
+**Frontend caller:** `IntradayPnLChart.jsx` → `useTradingStore.intradaySeries`
 
 **Request payload:** `none`
 
@@ -56,11 +59,16 @@
   "simulatedClockIso": "2026-12-04T14:18:24"
 }
 ```
-*Note: Last point is the live current tick matching `account.todayPnl`. Series anchored 09:15 → current tick.*
+
+**Series rules:**
+- Always starts with `{ "time": "09:15", "pnl": 0 }` as the session-open anchor
+- Last point matches `account.todayPnl` exactly
+- Points are appended each minute; if two consecutive points fall in the same minute, replace rather than append
 
 ---
 
-## 9.3 GET /dashboard/strategies — Get strategies for dashboard table
+## 9.3 GET /dashboard/strategies — Get strategies summary for dashboard table
+
 **Frontend caller:** `DashboardStrategiesTable.jsx` → `useTradingStore.strategies`
 
 **Request payload:** `none`
@@ -79,11 +87,10 @@
 }
 ```
 
-**Capabilities:** sortable by `Today's P&L` / `Status`; filterable; lifecycle actions per row
-
 ---
 
-## 9.4 GET /dashboard/risk-summary — Get risk summary for dashboard
+## 9.4 GET /dashboard/risk-summary — Get risk summary for dashboard panel
+
 **Frontend caller:** `RiskSummaryPanel.jsx` → `useTradingStore`
 
 **Request payload:** `none`
@@ -95,7 +102,12 @@
   "accountCapital": 2500000,
   "positionsCount": 4,
   "strategiesCount": 6,
-  "riskSettings": { "dailyLossLimit": 35000, "maxCapitalPerStrategy": 600000, "maxOpenPositions": 6, "maxOrderQty": 500 },
+  "riskSettings": {
+    "dailyLossLimit": 35000,
+    "maxCapitalPerStrategy": 600000,
+    "maxOpenPositions": 6,
+    "maxOrderQty": 500
+  },
   "dailyLossLimitBreached": false,
   "dailyLossPct": 0,
   "openPosPct": 66.67,
@@ -106,7 +118,10 @@
 
 ---
 
-## 9.5 GET /dashboard/positions — Get open positions (dashboard card)
+## 9.5 GET /dashboard/positions — Get open positions for dashboard card
+
+> **FIX:** `unrealizedPnl` removed from the position response shape. It is not a stored field — it is computed client-side. See Section 6.1 for the canonical position shape and the formula. The position shape here is identical to Section 6.1.
+
 **Frontend caller:** `PositionsTable.jsx` (embedded in dashboard) → `useTradingStore.positions`
 
 **Request payload:** `none`
@@ -115,20 +130,31 @@
 ```json
 {
   "positions": [
-    { "id": "POS-101", "symbol": "NIFTY 31DEC FUT", "strategyId": "STRAT-01", "side": "BUY", "qty": 150, "avgPrice": 24385.50, "ltp": 24442.25, "unrealizedPnl": 8511.25 },
-    { "id": "POS-102", "symbol": "BANKNIFTY 31DEC FUT", "strategyId": "STRAT-02", "side": "SELL", "qty": 60, "avgPrice": 52490.00, "ltp": 52398.50, "unrealizedPnl": 5490.00 },
-    { "id": "POS-103", "symbol": "RELIANCE", "strategyId": "STRAT-03", "side": "BUY", "qty": 200, "avgPrice": 1312.40, "ltp": 1319.85, "unrealizedPnl": 1490.00 },
-    { "id": "POS-104", "symbol": "HDFCBANK", "strategyId": "STRAT-03", "side": "SELL", "qty": 180, "avgPrice": 1794.00, "ltp": 1801.20, "unrealizedPnl": -1296.00 }
-  ]
+    {
+      "id": "POS-101",
+      "symbol": "NIFTY 31DEC FUT",
+      "strategyId": "STRAT-01",
+      "side": "BUY",
+      "qty": 150,
+      "avgPrice": 24385.50,
+      "ltp": 24442.25,
+      "entryTime": "2026-12-04T10:32:48",
+      "tickSize": 0.05,
+      "volatility": 6.5,
+      "marginRate": 0.14
+    }
+  ],
+  "count": 4
 }
 ```
 
-**Actions:** confirmation-gated Square Off per position
+**Client-side computation:** The dashboard computes `unrealizedPnl` from `(ltp − avgPrice) × qty` for BUY, `(avgPrice − ltp) × qty` for SELL. The backend must never include this computed field in any position response.
 
 ---
 
-## 9.6 GET /dashboard/latest-alerts — Get latest 5 alert log entries
-**Frontend caller:** `LatestAlertsPanel.jsx` → `useTradingStore.logs`
+## 9.6 GET /dashboard/latest-alerts — Get latest 5 operational log entries
+
+**Frontend caller:** `LatestAlertsPanel.jsx` → `useTradingStore.logs` (latest 5)
 
 **Request payload:** `none`
 
@@ -145,18 +171,37 @@
 }
 ```
 
-**Levels:** `INFO | WARNING | ERROR` — newest first, latest 5
+Returns the 5 most recent log entries, newest first. All three levels (`INFO`, `WARNING`, `ERROR`) are included.
 
 ---
 
-## Market data / clock
-- **Simulated clock:** `simulatedClockIso` (starts `2026-12-04T14:18:24`, advances 1s/tick)
-- **Market state:** `account.marketOpen` (boolean), `account.brokerConnected` (boolean)
-- **Stale data:** `isStaleData`, `staleSeconds` (threshold 5000 ms) — shown via `OperationalBanners.jsx`
+## 9.7 GET /dashboard/feed-health — Get market feed health / stale-data state
+
+> **NEW ENDPOINT** — Added because `OperationalBanners.jsx` reads `isStaleData` and `staleSeconds` from the store. In Phase 2, these values must come from the backend feed health state so the banner reflects the actual broker connection and data freshness.
+
+**Frontend consumer:** `OperationalBanners.jsx`
+
+**Request payload:** `none`
+
+**Response success (200 OK):**
+```json
+{
+  "brokerConnected": true,
+  "marketOpen": true,
+  "feedPaused": false,
+  "isStaleData": false,
+  "staleSeconds": 0,
+  "lastTickAt": "2026-12-04T14:18:24.000Z"
+}
+```
+
+**Stale-data rule:** `isStaleData = true` when `(now − lastTickAt) >= 5000 ms`. `staleSeconds = floor((now − lastTickAt) / 1000)`.
 
 ---
 
-## Mode badge
-**Frontend caller:** `ModeBadge.jsx` → `useTradingStore.account.mode`
+## Implementation Notes
 
-**Response:** `{ "mode": "live" }` or `{ "mode": "paper" }`
+- All dashboard endpoints are read-only aggregation views — they do not mutate state.
+- `unrealizedPnl` must NOT be included in any position response from the backend. It is always computed client-side.
+- Dashboard endpoints may be cached aggressively (e.g., 1-second TTL with stale-while-revalidate) since they are polled frequently.
+- Position shape must remain consistent across Section 4.1 (snapshot), Section 6.1 (list), and Section 9.5 (dashboard). One canonical shape, no extra computed fields.

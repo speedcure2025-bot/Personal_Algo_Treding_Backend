@@ -1,149 +1,155 @@
 # Section 13 — Utility / Shared Services
 
-**Domain:** Shared utilities, formatting, CSV export, logging event factory, toasts  
-**Contract source:** `src/services/loggingService.js`, `src/services/riskValidationService.js`, `src/utils/financialMath.js`, `src/utils/formatters.js`, `src/utils/csvExport.js`, `src/store/useTradingStore.js` (toasts)  
-**Auth required:** Varies (most are read-only utilities)  
-**Base URL (suggested):** `/api/v1`
+**Domain:** Shared utilities — formatting, financial math, CSV export, logging, toasts  
+**Contract source:** `src/services/loggingService.js`, `src/services/riskValidationService.js`, `src/utils/financialMath.js`, `src/utils/formatters.js`, `src/utils/csvExport.js`, `src/store/useTradingStore.js`  
+**Auth required:** N/A (all items in this section are client-side only)
+
+> **CRITICAL FIX:** The majority of items originally listed in this section as backend REST endpoints are **pure client-side functions** that never make HTTP calls. They must NOT be implemented as backend endpoints. This section now documents them as frontend utilities only. The two canonical analytics endpoints that belong on the backend have been moved to Section 8 (`/performance/analytics/...`).
 
 ---
 
-## 13.1 POST /utils/create-log-event — Create normalized audit log event
-**Contract source:** `src/services/loggingService.js` → `createLogEvent({...})`
+## Items Removed (Were Never Backend Endpoints)
 
-**Request payload:**
-```json
-{ "timeIso": "2026-12-04T14:18:24", "level": "INFO", "strategyId": "STRAT-01", "message": "Strategy started." }
-```
+The following were incorrectly listed as `POST /utils/...` endpoints in the original spec. Each is a pure JavaScript function with no network call:
 
-**Response success (200 OK):**
-```json
-{ "id": "LOG-2001", "time": "2026-12-04T14:18:24", "level": "INFO", "strategyId": "STRAT-01", "message": "Strategy started." }
-```
-
-**Sequence:** `logCounter` starts at 2000 (incrementing)
-
-**Log levels:** `INFO | WARNING | ERROR`
+| Original spec entry | Reality | Canonical location |
+|---------------------|---------|-------------------|
+| `POST /utils/create-log-event` | Pure factory function `createLogEvent()` in `loggingService.js` | Client-side only; logs persisted as side effects of backend operations |
+| `POST /utils/format-currency` | `formatCurrency(value)` in `formatters.js` | Client-side only |
+| `POST /utils/format-signed-pnl` | `formatSignedPnL(value)` in `formatters.js` | Client-side only |
+| `POST /utils/format-time-hms` | `formatTimeHMS(isoString)` in `formatters.js` | Client-side only |
+| `POST /utils/export-csv` | `downloadCsvFile(filename, headers, rows)` in `csvExport.js` | Client-side only (Blob + `URL.createObjectURL`) |
+| `POST /utils/calculate-position-pnl` | `calculatePositionPnL(position)` in `financialMath.js` | Canonical backend endpoint: `POST /performance/analytics/position-pnl` (§8.4) |
+| `POST /utils/calculate-used-margin` | `calculateUsedMargin(positions)` in `financialMath.js` | Canonical backend endpoint: `POST /performance/analytics/used-margin` (§8.5) |
+| `POST /toast` | `pushToast()` Zustand store action | Client-side only; toasts are UI state, not persisted |
 
 ---
 
-## 13.2 POST /utils/format-currency — Format INR currency
-**Contract source:** `src/utils/formatters.js` → `formatCurrency(value)`
+## Client-Side Utility Reference
 
-**Request payload:**
-```json
-{ "value": 12500.50, "locale": "en-IN", "currency": "INR", "showSign": true }
-```
-
-**Response success (200 OK):**
-```json
-{ "formatted": "+₹12,500.50" }
-```
+This section documents the correct client-side function signatures for reference during Phase 2 integration work. These are the actual functions the frontend uses — backend developers should match data shapes to these contracts.
 
 ---
 
-## 13.3 POST /utils/format-signed-pnl — Format signed P&L
-**Contract source:** `src/utils/formatters.js` → `formatSignedPnL(value)`
+### Log Event Factory
 
-**Request payload:**
-```json
-{ "value": -850.25 }
+**File:** `src/services/loggingService.js`
+
+```js
+// Creates a single log entry object (in-memory only, no HTTP call)
+createLogEvent({ timeIso, level, strategyId, message })
+// Returns: { id: "LOG-<n>", time, level, strategyId, message }
+
+// Prepends a new log entry to an existing array (immutably)
+prependLogEvent(logsArray, { timeIso, level, strategyId, message })
+// Returns: { entry, logs: [newEntry, ...existingLogs] }
 ```
 
-**Response success (200 OK):**
-```json
-{ "formatted": "-₹850.25" }
-```
+Log ID counter starts at 2000 and increments by 1 per entry.
 
 ---
 
-## 13.4 POST /utils/format-time-hms — Format ISO time to HH:mm
-**Contract source:** `src/utils/formatters.js` → `formatTimeHMS(isoString)`
+### Financial Math Functions
 
-**Request payload:**
-```json
-{ "isoString": "2026-12-04T14:18:24" }
-```
+**File:** `src/utils/financialMath.js`
 
-**Response success (200 OK):**
-```json
-{ "formatted": "14:18" }
-```
+```js
+// Unrealized P&L for an open position
+calculatePositionPnL(position)
+// BUY: (ltp - avgPrice) × qty   SELL: (avgPrice - ltp) × qty
+// Returns: number (rounded to 2dp)
 
----
+// Total margin blocked across all open positions
+calculateUsedMargin(positions)
+// sum(position.qty × position.avgPrice × position.marginRate)
+// Returns: number (rounded to 2dp)
 
-## 13.5 POST /utils/export-csv — Export data as RFC-4180 CSV
-**Contract source:** `src/utils/csvExport.js` → `exportToCsv(rows, filename)`
+// Per-strategy today's P&L + tradesToday count
+computeStrategyIntradayMetrics(strategies, positions, trades, referenceDate)
+// Returns: strategy[] with todayPnl and tradesToday fields added
 
-**Request payload:**
-```json
-{ "rows": [ { "id": "TRD-2408", "symbol": "FINNIFTY 08DEC 24200 CE", "pnl": 2624.00 } ], "filename": "trade-log-2026-12-04.csv" }
-```
+// Filter trades to a date range relative to referenceDate
+filterTradesByRange(trades, rangeId, referenceDate)
+// rangeId: 'today' | '1w' | '1m' | '3m' | '1y' | 'all'
+// Returns: trade[]
 
-**Response success (200 OK):** `text/csv` file download
+// Build equity curve and daily P&L bar data for the Performance page
+buildPerformanceChartData({ allTrades, rangeTrades, rangeId, sessionOpeningCapital, referenceDate })
+// Returns: { startingEquity, endingEquity, currentRealizedEquity, netPnl, maxDrawdown, equityPoints, pnlBars }
 
-**CSV format (RFC-4180):** fields with commas/quotes/newlines are double-quoted; quotes escaped by doubling.
-
----
-
-## 13.6 POST /utils/calculate-position-pnl — Calculate position P&L
-**Contract source:** `src/utils/financialMath.js` → `calculatePositionPnL(position)`
-
-**Request payload:**
-```json
-{ "position": { "id": "POS-101", "symbol": "NIFTY 31DEC FUT", "side": "BUY", "qty": 150, "avgPrice": 24385.50, "ltp": 24442.25 } }
-```
-
-**Response success (200 OK):**
-```json
-{ "pnl": 8511.25 }
+// Per-strategy performance statistics
+calculateStrategyPerformanceStats(strategies, trades)
+// Returns: { strategyId, strategyName, mode, status, totalPnl, trades, winRate, avgWin, avgLoss, maxDrawdown }[]
 ```
 
 ---
 
-## 13.7 POST /utils/calculate-used-margin — Calculate used margin
-**Contract source:** `src/utils/financialMath.js` → `calculateUsedMargin(positions)`
+### Formatting Functions
 
-**Request payload:**
-```json
-{ "positions": [ { "qty": 150, "avgPrice": 24385.50, "marginRate": 0.14 }, ... ] }
-```
+**File:** `src/utils/formatters.js`
 
-**Response success (200 OK):**
-```json
-{ "usedMargin": 512096.25 }
+```js
+formatCurrency(value)
+// "₹12,500.50" (en-IN locale, 2dp)
+
+formatSignedPnL(value)
+// "+₹12,500.50" for positive, "-₹850.25" for negative
+
+formatTimeHMS(isoString)
+// "14:18:24" (HH:mm:ss from ISO datetime)
+
+formatDateShort(isoDateString)
+// "04 Dec" (abbreviated day+month from YYYY-MM-DD)
 ```
 
 ---
 
-## 13.8 POST /toast — Push toast notification
-**Contract source:** `src/store/useTradingStore.js` → `pushToast({ type, title, message })`
+### CSV Export Functions
 
-**Request payload:**
-```json
-{ "type": "success", "title": "Strategy Running", "message": "NIFTY Opening Range Breakout is now Running (LIVE)." }
+**File:** `src/utils/csvExport.js`
+
+```js
+// Generate RFC-4180 CSV string from rows
+generateCsvContent(headers, rows)
+// headers: [{ key: string, label: string }]
+// rows: Record<string, any>[]
+// Returns: string (RFC-4180 formatted CSV)
+
+// Generate and trigger browser download
+downloadCsvFile(filename, headers, rows)
+// filename: string (e.g. "trade-log-2026-12-04.csv")
+// No return value; triggers file download in browser
 ```
-*`type` ∈ `info | success | warning | error`*
 
-**Response success (200 OK):**
-```json
-{ "ok": true, "toastId": "TOAST-1" }
-```
-
-**Toast lifecycle:** auto-dismiss after 3800 ms; max 3 toasts displayed at once
+> **Note:** The function `exportToCsv` does not exist in the codebase. Use `generateCsvContent` and `downloadCsvFile` as documented above.
 
 ---
 
-## Currency / formatting constants
-| Constant | Value |
-|----------|-------|
-| `CURRENCY_SYMBOL` | `₹` |
-| Locale | `en-IN` |
-| Decimals | 2 |
-| P&L sign | explicit `+` / `-` |
+### Toast Notifications (Client-only)
+
+**Store:** `useTradingStore.js`
+
+```js
+pushToast({ type, title, message })
+// type: 'info' | 'success' | 'warning' | 'error'
+// Auto-dismisses after 3800ms; max 3 toasts displayed simultaneously
+// Returns: toastId string
+
+dismissToast(id)
+// Immediately removes the toast with the given id
+
+clearAllToasts()
+// Removes all active toasts
+```
+
+Toasts are entirely client-side Zustand state. The backend does not know about toasts.
 
 ---
 
-## Mock / Phase 1 notes
-- Most utilities are pure functions in Phase 1; Phase 2 may expose formatting/analytics as lightweight backend endpoints.
-- CSV export is browser-side (no backend endpoint needed) in Phase 1.
-- Toasts are client-only state (Zustand store) — no backend persistence.
+## Implementation Notes
+
+- None of the items in this section require backend implementation.
+- For the two analytics functions that do have backend equivalents, use:
+  - `calculatePositionPnL` → `POST /performance/analytics/position-pnl` (Section 8.4)
+  - `calculateUsedMargin` → `POST /performance/analytics/used-margin` (Section 8.5)
+- Currency formatting, log event creation, CSV export, and toast management are all permanent client-side concerns — they will not move to the backend in Phase 2.
