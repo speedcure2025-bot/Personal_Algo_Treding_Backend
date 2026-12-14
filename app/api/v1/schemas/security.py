@@ -8,24 +8,25 @@ from app.api.v1.schemas.auth import SessionDescriptor, SecurityActivityEvent  # 
 
 
 class SecurityOverview(BaseModel):
-    mfa_enabled: bool
-    recovery_codes_remaining: int
-    recovery_codes_total: int
-    last_login_at: Optional[datetime] = None
-    last_login_device: Optional[str] = None
-    previous_login: Optional[dict] = None
-    password_updated_at: Optional[datetime] = None
+    mfa_enabled: bool = Field(serialization_alias="mfaEnabled")
+    recovery_codes_remaining: int = Field(serialization_alias="recoveryCodesRemaining")
+    recovery_codes_total: int = Field(serialization_alias="recoveryCodesTotal")
+    last_login_at: Optional[datetime] = Field(None, serialization_alias="lastLoginAt")
+    last_login_device: Optional[str] = Field(None, serialization_alias="lastLoginDevice")
+    previous_login: Optional[dict] = Field(None, serialization_alias="previousLogin")
+    password_updated_at: Optional[datetime] = Field(None, serialization_alias="passwordUpdatedAt")
     sessions: List[SessionDescriptor] = []
     activity: List[SecurityActivityEvent] = []
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True, "populate_by_name": True}
 
 
 class ChangePasswordRequest(BaseModel):
-    session_id: str
-    current_password: str
-    new_password: str = Field(min_length=10)
+    session_id: str = Field(alias="sessionId")
+    current_password: str = Field(alias="currentPassword")
+    new_password: str = Field(alias="newPassword", min_length=10)
+
+    model_config = {"populate_by_name": True}
 
 
 class ChangePasswordResponse(BaseModel):
@@ -34,27 +35,35 @@ class ChangePasswordResponse(BaseModel):
 
 
 class BeginMfaSetupRequest(BaseModel):
-    session_id: str
+    session_id: str = Field(alias="sessionId")
+
+    model_config = {"populate_by_name": True}
 
 
 class BeginMfaSetupResponse(BaseModel):
     ok: bool
-    setup: dict  # secret, otpauth_url, demo_code, issued_at
+    setup: Optional[dict] = None  # secret, otpauthUrl, issuedAt
 
 
 class ConfirmMfaSetupRequest(BaseModel):
-    session_id: str
+    session_id: str = Field(alias="sessionId")
     code: str
+
+    model_config = {"populate_by_name": True}
 
 
 class ConfirmMfaSetupResponse(BaseModel):
     ok: bool
-    recovery_codes: List[dict] = []
+    recovery_codes: List[dict] = Field(default=[], serialization_alias="recoveryCodes")
     overview: Optional[SecurityOverview] = None
+
+    model_config = {"populate_by_name": True}
 
 
 class DisableMfaRequest(BaseModel):
-    session_id: str
+    session_id: str = Field(alias="sessionId")
+
+    model_config = {"populate_by_name": True}
 
 
 class DisableMfaResponse(BaseModel):
@@ -63,48 +72,48 @@ class DisableMfaResponse(BaseModel):
 
 
 class RegenerateRecoveryCodesRequest(BaseModel):
-    session_id: str
+    session_id: str = Field(alias="sessionId")
+
+    model_config = {"populate_by_name": True}
 
 
 class RegenerateRecoveryCodesResponse(BaseModel):
     ok: bool
-    recovery_codes: List[dict] = []
+    recovery_codes: List[dict] = Field(default=[], serialization_alias="recoveryCodes")
     overview: Optional[SecurityOverview] = None
 
-
-class RevealRecoveryCodesRequest(BaseModel):
-    session_id: str
+    model_config = {"populate_by_name": True}
 
 
+# No request body — GET endpoint reads session from cookie.
 class RevealRecoveryCodesResponse(BaseModel):
     ok: bool
-    recovery_codes: List[str]
+    recovery_codes: List[str] = Field(default=[], serialization_alias="recoveryCodes")
 
-
-class RevokeSessionRequest(BaseModel):
-    session_id: str
-    target_session_id: str
+    model_config = {"populate_by_name": True}
 
 
 class RevokeSessionResponse(BaseModel):
     ok: bool
-    revoked_current: bool
-    revoked_count: int
+    revoked_current: bool = Field(serialization_alias="revokedCurrent")
+    revoked_count: int = Field(serialization_alias="revokedCount")
     overview: Optional[SecurityOverview] = None
 
-
-class RevokeOtherSessionsRequest(BaseModel):
-    session_id: str
+    model_config = {"populate_by_name": True}
 
 
 class RevokeOtherSessionsResponse(BaseModel):
     ok: bool
-    revoked_count: int
+    revoked_count: int = Field(serialization_alias="revokedCount")
     overview: Optional[SecurityOverview] = None
+
+    model_config = {"populate_by_name": True}
 
 
 class SimulateSessionExpiryRequest(BaseModel):
-    session_id: str
+    session_id: str = Field(alias="sessionId")
+
+    model_config = {"populate_by_name": True}
 
 
 class SimulateSessionExpiryResponse(BaseModel):
@@ -112,7 +121,9 @@ class SimulateSessionExpiryResponse(BaseModel):
 
 
 class LogoutRequest(BaseModel):
-    session_id: str
+    session_id: str = Field(alias="sessionId")
+
+    model_config = {"populate_by_name": True}
 
 
 class LogoutResponse(BaseModel):

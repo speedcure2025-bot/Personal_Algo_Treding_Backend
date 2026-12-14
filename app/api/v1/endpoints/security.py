@@ -17,11 +17,8 @@ from app.api.v1.schemas.security import (
     DisableMfaResponse,
     RegenerateRecoveryCodesRequest,
     RegenerateRecoveryCodesResponse,
-    RevealRecoveryCodesRequest,
     RevealRecoveryCodesResponse,
-    RevokeSessionRequest,
     RevokeSessionResponse,
-    RevokeOtherSessionsRequest,
     RevokeOtherSessionsResponse,
     SimulateSessionExpiryRequest,
     SimulateSessionExpiryResponse,
@@ -53,11 +50,14 @@ def get_security_overview(
 @router.post("/change-password", response_model=ChangePasswordResponse, tags=["security"])
 def change_password(
     request: ChangePasswordRequest,
+    current_session_id: Optional[str] = Cookie(None, alias=SESSION_COOKIE),
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
     """Change password (authenticated via session cookie / Bearer)."""
-    return security_service.change_password(current_user.id, request.current_password, request.new_password)
+    return security_service.change_password(
+        current_user.id, request.current_password, request.new_password, current_session_id
+    )
 
 
 @router.post("/mfa/begin-setup", response_model=BeginMfaSetupResponse, tags=["security"])
@@ -73,31 +73,34 @@ def begin_mfa_setup(
 @router.post("/mfa/confirm-setup", response_model=ConfirmMfaSetupResponse, tags=["security"])
 def confirm_mfa_setup(
     request: ConfirmMfaSetupRequest,
+    current_session_id: Optional[str] = Cookie(None, alias=SESSION_COOKIE),
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
     """Confirm MFA setup with a TOTP code; issues 10 recovery codes."""
-    return security_service.confirm_mfa_setup(current_user.id, request.code)
+    return security_service.confirm_mfa_setup(current_user.id, request.code, current_session_id)
 
 
 @router.post("/mfa/disable", response_model=DisableMfaResponse, tags=["security"])
 def disable_mfa(
     request: DisableMfaRequest,
+    current_session_id: Optional[str] = Cookie(None, alias=SESSION_COOKIE),
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
     """Disable MFA and destroy the secret + recovery codes."""
-    return security_service.disable_mfa(current_user.id)
+    return security_service.disable_mfa(current_user.id, current_session_id)
 
 
 @router.post("/recovery-codes/regenerate", response_model=RegenerateRecoveryCodesResponse, tags=["security"])
 def regenerate_recovery_codes(
     request: RegenerateRecoveryCodesRequest,
+    current_session_id: Optional[str] = Cookie(None, alias=SESSION_COOKIE),
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
     """Regenerate the 10 single-use recovery codes (MFA required)."""
-    return security_service.regenerate_recovery_codes(current_user.id)
+    return security_service.regenerate_recovery_codes(current_user.id, current_session_id)
 
 
 @router.get("/recovery-codes/reveal", response_model=RevealRecoveryCodesResponse, tags=["security"])
@@ -116,8 +119,8 @@ def reveal_recovery_codes(
 
 
 # NOTE: /sessions/others MUST be registered BEFORE the parameterized
-# /sessions/{target_session_id} route, otherwise FastAPI matches "others"
-# as a target_session_id path parameter.
+# /sessions/{target_session_id} route so FastAPI doesn't match "others"
+# as a path parameter.
 @router.delete("/sessions/others", response_model=RevokeOtherSessionsResponse, tags=["security"])
 def revoke_other_sessions(
     current_session_id: Optional[str] = Cookie(None, alias=SESSION_COOKIE),
@@ -144,8 +147,8 @@ def get_activity_timeline(
     security_service: SecurityService = Depends(get_security_service),
     current_user=Depends(get_current_user),
 ):
-    """Get the security activity timeline (canonical endpoint)."""
-    return security_service.get_activity_timeline()
+    """Get the security activity timeline for the current user."""
+    return security_service.get_activity_timeline(current_user.id)
 
 
 @router.post("/demo/simulate-expiry", response_model=SimulateSessionExpiryResponse, tags=["security"])

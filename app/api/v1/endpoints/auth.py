@@ -275,7 +275,7 @@ def get_security_activity(
     current_user=Depends(get_current_user),
 ):
     """Get security activity events. Alias for GET /security/activity-timeline."""
-    return auth_service.get_security_activity()
+    return auth_service.get_security_activity(user_id=current_user.id)
 
 
 @router.get("/mfa/state", response_model=MfaStateResponse, tags=["auth"])

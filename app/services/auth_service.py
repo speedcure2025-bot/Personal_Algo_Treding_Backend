@@ -547,14 +547,12 @@ class AuthService:
             ),
         }
 
-    def get_security_activity(self, limit: int = 60):
-        """Get security activity events (newest first)."""
-        activities = (
-            self.db.query(SecurityActivity)
-            .order_by(SecurityActivity.at.desc())
-            .limit(limit)
-            .all()
-        )
+    def get_security_activity(self, user_id: Optional[str] = None, limit: int = 60):
+        """Get security activity events (newest first), scoped to user when provided."""
+        query = self.db.query(SecurityActivity)
+        if user_id:
+            query = query.filter(SecurityActivity.user_id == user_id)
+        activities = query.order_by(SecurityActivity.at.desc()).limit(limit).all()
         return {
             "activity": [
                 {
@@ -633,6 +631,7 @@ class AuthService:
         """Append a security activity event with a collision-safe ID."""
         activity = SecurityActivity(
             id=_new_id("ACT"),
+            user_id=user_id,
             type=type_,
             label=label,
             detail=detail,

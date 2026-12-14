@@ -5,6 +5,10 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
 from app.api.v1.api import api_router
+import app.models  # noqa: F401 — registers all models on Base.metadata
+from app.db.session import init_db
+
+init_db()
 
 app = FastAPI(
     title=settings.APP_NAME,
