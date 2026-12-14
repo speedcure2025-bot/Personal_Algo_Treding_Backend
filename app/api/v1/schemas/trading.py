@@ -1,18 +1,37 @@
-"""Trading engine & market data schemas."""
+"""Trading engine & market data schemas.
+
+All response models use camelCase keys (alias_generator) to match the frontend
+contract defined in Section 4 of backend-api-spec.
+"""
 
 from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel, Field
+from pydantic.alias_generators import to_camel
 
 
-class StrategyBase(BaseModel):
+class _CamelModel(BaseModel):
+    """Base model that serialises to camelCase for all response payloads."""
+
+    model_config = {
+        "alias_generator": to_camel,
+        "populate_by_name": True,
+        "from_attributes": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Canonical data types
+# ---------------------------------------------------------------------------
+
+class StrategySchema(_CamelModel):
     id: str
     name: str
     description: Optional[str] = None
     instruments: List[str] = []
     timeframe: Optional[str] = None
-    mode: str = "paper"  # paper | live
-    status: str = "stopped"  # running | paused | stopped | error
+    mode: str = "paper"           # paper | live
+    status: str = "stopped"       # running | paused | stopped | error
     loss_limit_stopped: bool = False
     allocated_capital: float = 0.0
     today_pnl: float = 0.0
@@ -20,15 +39,12 @@ class StrategyBase(BaseModel):
     error_message: Optional[str] = None
     params: Optional[dict] = None
 
-    class Config:
-        from_attributes = True
 
-
-class PositionBase(BaseModel):
+class PositionSchema(_CamelModel):
     id: str
     symbol: str
     strategy_id: str
-    side: str  # BUY | SELL
+    side: str                     # BUY | SELL
     qty: int
     avg_price: float
     ltp: float
@@ -37,27 +53,21 @@ class PositionBase(BaseModel):
     volatility: float = 1.5
     margin_rate: float = 0.2
 
-    class Config:
-        from_attributes = True
 
-
-class OrderBase(BaseModel):
+class OrderSchema(_CamelModel):
     id: str
     time: datetime
     strategy_id: str
     symbol: str
-    side: str  # BUY | SELL
-    type: str  # MARKET | LIMIT | SL
+    side: str                     # BUY | SELL
+    type: str                     # MARKET | LIMIT | SL
     qty: int
     price: float
-    status: str  # open | executed | rejected | cancelled
+    status: str                   # open | executed | rejected | cancelled
     reason: Optional[str] = None
 
-    class Config:
-        from_attributes = True
 
-
-class TradeBase(BaseModel):
+class TradeSchema(_CamelModel):
     id: str
     strategy_id: str
     symbol: str
@@ -69,199 +79,167 @@ class TradeBase(BaseModel):
     exit_price: Optional[float] = None
     pnl: Optional[float] = None
 
-    class Config:
-        from_attributes = True
 
-
-class Account(BaseModel):
+class AccountSchema(_CamelModel):
     capital: float
     used_margin: float
     available_margin: float
     today_pnl: float
-    mode: str  # paper | live
+    mode: str                     # paper | live
     broker_connected: bool
     broker_name: Optional[str] = None
     market_open: bool
 
-    class Config:
-        from_attributes = True
 
-
-class RiskSettings(BaseModel):
+class RiskSettingsSchema(_CamelModel):
     daily_loss_limit: float
     max_capital_per_strategy: float
     max_open_positions: int
     max_order_qty: int
 
-    class Config:
-        from_attributes = True
 
-
-class LogEvent(BaseModel):
+class LogEventSchema(_CamelModel):
     id: str
     time: datetime
-    level: str  # INFO | WARNING | ERROR
+    level: str                    # INFO | WARNING | ERROR
     strategy_id: Optional[str] = None
     message: str
 
-    class Config:
-        from_attributes = True
 
-
-class IntradayPoint(BaseModel):
+class IntradayPointSchema(BaseModel):
+    """Time-series point — no aliasing needed (keys already match spec)."""
     time: str
     pnl: float
 
 
-# --- Snapshot ---
+# ---------------------------------------------------------------------------
+# 4.1 GET /trading/snapshot
+# ---------------------------------------------------------------------------
 
-class TradingSnapshot(BaseModel):
-    account: Account
-    strategies: List[StrategyBase] = []
-    positions: List[PositionBase] = []
-    orders: List[OrderBase] = []
-    trades: List[TradeBase] = []
-    risk_settings: RiskSettings
-    logs: List[LogEvent] = []
-    intraday_series: List[IntradayPoint] = []
+class TradingSnapshotResponse(_CamelModel):
+    account: AccountSchema
+    strategies: List[StrategySchema] = []
+    positions: List[PositionSchema] = []
+    orders: List[OrderSchema] = []
+    trades: List[TradeSchema] = []
+    risk_settings: RiskSettingsSchema
+    logs: List[LogEventSchema] = []
+    intraday_series: List[IntradayPointSchema] = []
     simulated_clock_iso: datetime
 
 
-# --- Strategy lifecycle ---
+# ---------------------------------------------------------------------------
+# 4.2 GET /trading/account
+# ---------------------------------------------------------------------------
 
-class StartStrategyRequest(BaseModel):
-    strategy_id: str
+class AccountResponse(_CamelModel):
+    ok: bool = True
+    account: AccountSchema
 
 
-class StartStrategyResponse(BaseModel):
-    ok: bool
-    strategy_id: str
+# ---------------------------------------------------------------------------
+# 4.3 POST /trading/tick
+# ---------------------------------------------------------------------------
+
+class TickPositionUpdate(_CamelModel):
+    id: str
+    ltp: float
+    strategy_active: bool = True
+
+
+class TickStrategyUpdate(_CamelModel):
+    id: str
     status: str
+    today_pnl: float
+
+
+class TickAccountUpdate(_CamelModel):
+    today_pnl: float
+    used_margin: float
+    available_margin: float
     mode: str
-    message: Optional[str] = None
 
 
-class PauseStrategyRequest(BaseModel):
-    strategy_id: str
+class TickResponse(_CamelModel):
+    tick_counter: int
+    simulated_clock_iso: datetime
+    positions: List[TickPositionUpdate] = []
+    strategies: List[TickStrategyUpdate] = []
+    account: Optional[TickAccountUpdate] = None
+    intraday_series: List[IntradayPointSchema] = []
+    daily_loss_limit_breached: bool = False
+    is_stale_data: bool = False
+    stale_seconds: int = 0
 
 
-class StopStrategyRequest(BaseModel):
-    strategy_id: str
+# ---------------------------------------------------------------------------
+# 4.4 POST /trading/broker/toggle
+# ---------------------------------------------------------------------------
 
-
-class AcknowledgeErrorRequest(BaseModel):
-    strategy_id: str
-
-
-class SetModeRequest(BaseModel):
-    strategy_id: str
-    next_mode: str  # paper | live
-
-
-class UpdateCapitalRequest(BaseModel):
-    strategy_id: str
-    next_capital: float
-
-
-class UpdateCapitalResponse(BaseModel):
-    ok: bool
-    strategy_id: str
-    allocated_capital: float
-    message: Optional[str] = None
-
-
-# --- Order placement ---
-
-class SubmitOrderRequest(BaseModel):
-    strategy_id: str
-    symbol: str
-    side: str  # BUY | SELL
-    type: str = "LIMIT"  # MARKET | LIMIT | SL
-    qty: int = Field(gt=0)
-    price: float = Field(gt=0)
-
-
-class SubmitOrderResponse(BaseModel):
-    ok: bool
-    order_id: Optional[str] = None
-    status: Optional[str] = None
-    position_id: Optional[str] = None
-    reason: Optional[str] = None
-    message: Optional[str] = None
-
-
-# --- Square off ---
-
-class SquareOffRequest(BaseModel):
-    position_id: str
-
-
-class SquareOffResponse(BaseModel):
-    ok: bool
-    position_id: str
-    symbol: str
-    side: str
-    qty: int
-    exit_price: float
-    realized_pnl: float
-    closing_order_id: Optional[str] = None
-    trade_id: Optional[str] = None
-    message: Optional[str] = None
-
-
-# --- Cancel order ---
-
-class CancelOrderRequest(BaseModel):
-    order_id: str
-
-
-class CancelOrderResponse(BaseModel):
-    ok: bool
-    order_id: str
-    status: str
-    symbol: str
-    message: Optional[str] = None
-
-
-# --- Simulation ---
-
-class ToggleBrokerResponse(BaseModel):
+class ToggleBrokerResponse(_CamelModel):
     ok: bool
     broker_connected: bool
     message: str
 
 
-class ToggleFeedResponse(BaseModel):
+# ---------------------------------------------------------------------------
+# 4.5 POST /trading/feed/toggle-pause
+# ---------------------------------------------------------------------------
+
+class ToggleFeedResponse(_CamelModel):
     ok: bool
     feed_paused: bool
     message: str
 
 
-class SimulateLossBreachResponse(BaseModel):
+# ---------------------------------------------------------------------------
+# 4.6 POST /trading/simulate/loss-breach
+# ---------------------------------------------------------------------------
+
+class SimulateLossBreachResponse(_CamelModel):
     ok: bool
     already_breached: bool
-    trade_id: Optional[str] = None
     today_pnl: Optional[float] = None
+    message: Optional[str] = None
 
 
-class ResetSnapshotResponse(BaseModel):
+# ---------------------------------------------------------------------------
+# 4.7 POST /trading/reset-snapshot
+# ---------------------------------------------------------------------------
+
+class ResetSnapshotResponse(_CamelModel):
     ok: bool
-    snapshot: TradingSnapshot
+    snapshot: TradingSnapshotResponse
 
 
-# --- Tick ---
+# ---------------------------------------------------------------------------
+# Strategy lifecycle request bodies
+# ---------------------------------------------------------------------------
 
-class TickResponse(BaseModel):
-    tick_counter: int
-    simulated_clock_iso: datetime
-    positions: List[PositionBase] = []
-    strategies: List[StrategyBase] = []
-    account: Optional[Account] = None
-    intraday_series: List[IntradayPoint] = []
-    daily_loss_limit_breached: bool = False
-    is_stale_data: bool = False
-    stale_seconds: int = 0
+class SetModeRequest(BaseModel):
+    next_mode: str                # paper | live
 
+
+class UpdateCapitalRequest(BaseModel):
+    next_capital: float
+
+
+# ---------------------------------------------------------------------------
+# Order placement
+# ---------------------------------------------------------------------------
+
+class SubmitOrderRequest(BaseModel):
+    strategy_id: str
+    symbol: str
+    side: str                     # BUY | SELL
+    type: str = "LIMIT"           # MARKET | LIMIT | SL
+    qty: int = Field(gt=0)
+    price: float = Field(gt=0)
+
+
+# ---------------------------------------------------------------------------
+# Error
+# ---------------------------------------------------------------------------
 
 class ErrorResponse(BaseModel):
     ok: bool = False

@@ -3,7 +3,7 @@
 from typing import List, Optional
 from pydantic import BaseModel, Field
 
-from app.api.v1.schemas.trading import RiskSettings
+from app.api.v1.schemas.trading import RiskSettingsSchema as RiskSettings
 
 
 class RiskSettingsRequest(BaseModel):

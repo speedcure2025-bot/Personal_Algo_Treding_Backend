@@ -4,7 +4,13 @@ from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel
 
-from app.api.v1.schemas.trading import Account, IntradayPoint, StrategyBase, PositionBase, LogEvent
+from app.api.v1.schemas.trading import (
+    AccountSchema as Account,
+    IntradayPointSchema as IntradayPoint,
+    StrategySchema as StrategyBase,
+    PositionSchema as PositionBase,
+    LogEventSchema as LogEvent,
+)
 
 
 class DashboardSummary(BaseModel):

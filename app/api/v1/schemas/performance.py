@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel, Field
 
-from app.api.v1.schemas.trading import TradeBase
+from app.api.v1.schemas.trading import TradeSchema as TradeBase
 
 
 class TradeFilterRequest(BaseModel):

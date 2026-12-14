@@ -1,10 +1,12 @@
-"""Trading engine service - business logic for trading endpoints."""
+"""Trading engine service — business logic for Section 4 endpoints."""
 
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, date, timezone
 from typing import List, Optional
 import math
 import random
+import uuid
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.account_base import AccountBase
@@ -15,13 +17,95 @@ from app.models.trade import Trade
 from app.models.log import Log
 from app.models.risk_setting import RiskSetting
 
+# Module-level timestamp tracking the last time a live tick was processed.
+# Resets on server restart, which is acceptable for a Phase-1 simulation aid.
+_last_live_tick_time: Optional[datetime] = None
+
 
 class TradingService:
     def __init__(self, db: Session):
         self.db = db
 
-    def get_initial_snapshot(self):
-        """Get initial trading snapshot."""
+    # -----------------------------------------------------------------------
+    # Internal helpers
+    # -----------------------------------------------------------------------
+
+    def _today_utc(self) -> date:
+        return datetime.now(timezone.utc).date()
+
+    def _new_id(self, prefix: str) -> str:
+        """Generate a collision-safe prefixed ID."""
+        return f"{prefix}-{uuid.uuid4().hex[:8].upper()}"
+
+    def _compute_strategy_pnl(self, strategy: Strategy, today: date) -> None:
+        """
+        Recompute strategy.today_pnl and strategy.trades_today from the DB.
+
+        today_pnl  = realized PnL from trades closed today
+                   + unrealized PnL from open positions
+
+        trades_today = count of trades whose exit_time falls on today.
+        """
+        # Realized PnL: sum pnl of trades closed today for this strategy
+        realized = (
+            self.db.query(func.coalesce(func.sum(Trade.pnl), 0.0))
+            .filter(
+                Trade.strategy_id == strategy.id,
+                Trade.exit_time.isnot(None),
+                func.date(Trade.exit_time) == today,
+            )
+            .scalar()
+        )
+
+        # Unrealized PnL: sum per position for this strategy
+        positions = (
+            self.db.query(Position)
+            .filter(Position.strategy_id == strategy.id)
+            .all()
+        )
+        unrealized = sum(
+            (p.ltp - p.avg_price) * p.qty if p.side == "BUY"
+            else (p.avg_price - p.ltp) * p.qty
+            for p in positions
+        )
+
+        # trades_today: count closed trades today
+        trades_today_count = (
+            self.db.query(func.count(Trade.id))
+            .filter(
+                Trade.strategy_id == strategy.id,
+                Trade.exit_time.isnot(None),
+                func.date(Trade.exit_time) == today,
+            )
+            .scalar()
+        )
+
+        strategy.today_pnl = round(float(realized) + unrealized, 2)
+        strategy.trades_today = trades_today_count
+
+    def _compute_account_fields(
+        self,
+        account: AccountBase,
+        positions: List[Position],
+        strategies: List[Strategy],
+    ) -> AccountBase:
+        """
+        Compute server-side derived fields (mutates account in place, no flush).
+
+        usedMargin      = Σ(qty × avgPrice × marginRate)
+        availableMargin = capital − usedMargin
+        todayPnl        = Σ(strategy.today_pnl)
+        mode            = "live" if any strategy is live, else "paper"
+        """
+        account.used_margin = round(
+            sum(p.qty * p.avg_price * p.margin_rate for p in positions), 2
+        )
+        account.available_margin = round(account.capital - account.used_margin, 2)
+        account.today_pnl = round(sum(s.today_pnl for s in strategies), 2)
+        account.mode = "live" if any(s.mode == "live" for s in strategies) else "paper"
+        return account
+
+    def _ensure_account(self) -> AccountBase:
         account = self.db.query(AccountBase).first()
         if not account:
             account = AccountBase(
@@ -37,18 +121,132 @@ class TradingService:
             )
             self.db.add(account)
             self.db.commit()
+        return account
 
+    def _ensure_risk_settings(self) -> RiskSetting:
+        risk = self.db.query(RiskSetting).first()
+        if not risk:
+            risk = RiskSetting()
+            self.db.add(risk)
+            self.db.commit()
+        return risk
+
+    def _build_intraday_series(self, strategy_id: Optional[str] = None) -> list:
+        """
+        Build an intraday cumulative PnL series from actual closed trades today.
+
+        Each closed trade contributes its pnl at its exit_time.
+        Returns at minimum the session-open anchor (09:15 → 0).
+        """
+        today = self._today_utc()
+
+        query = (
+            self.db.query(Trade.exit_time, Trade.pnl)
+            .filter(
+                Trade.exit_time.isnot(None),
+                func.date(Trade.exit_time) == today,
+            )
+        )
+        if strategy_id:
+            query = query.filter(Trade.strategy_id == strategy_id)
+
+        trades = query.order_by(Trade.exit_time).all()
+
+        series = [{"time": "09:15", "pnl": 0.0}]
+        cumulative = 0.0
+        for exit_time, pnl in trades:
+            cumulative = round(cumulative + (pnl or 0.0), 2)
+            series.append({
+                "time": exit_time.astimezone(timezone.utc).strftime("%H:%M"),
+                "pnl": cumulative,
+            })
+
+        # Append current open-position unrealized PnL at current time if
+        # there are any open positions (keeps the chart live during the session).
+        positions = self.db.query(Position).all()
+        if positions:
+            unrealized = sum(
+                (p.ltp - p.avg_price) * p.qty if p.side == "BUY"
+                else (p.avg_price - p.ltp) * p.qty
+                for p in positions
+            )
+            series.append({
+                "time": datetime.now(timezone.utc).strftime("%H:%M"),
+                "pnl": round(cumulative + unrealized, 2),
+            })
+
+        return series
+
+    def _push_log(self, level: str, strategy_id: Optional[str], message: str) -> None:
+        log = Log(
+            id=self._new_id("LOG"),
+            time=datetime.now(timezone.utc),
+            level=level,
+            strategy_id=strategy_id,
+            message=message,
+        )
+        self.db.add(log)
+        self.db.commit()
+
+    def _record_trade(
+        self,
+        strategy_id: str,
+        symbol: str,
+        side: str,
+        qty: int,
+        entry_time: datetime,
+        entry_price: float,
+        exit_price: float,
+    ) -> Trade:
+        """Create and persist a closed trade record, then update strategy counters."""
+        pnl = round(
+            (exit_price - entry_price) * qty if side == "BUY"
+            else (entry_price - exit_price) * qty,
+            2,
+        )
+        trade = Trade(
+            id=self._new_id("TRD"),
+            strategy_id=strategy_id,
+            symbol=symbol,
+            side=side,
+            qty=qty,
+            entry_time=entry_time,
+            entry_price=entry_price,
+            exit_time=datetime.now(timezone.utc),
+            exit_price=exit_price,
+            pnl=pnl,
+        )
+        self.db.add(trade)
+
+        # Update strategy counters immediately so the snapshot is consistent.
+        strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
+        if strategy:
+            strategy.today_pnl = round(strategy.today_pnl + pnl, 2)
+            strategy.trades_today = strategy.trades_today + 1
+
+        self.db.commit()
+        return trade
+
+    # -----------------------------------------------------------------------
+    # 4.1 GET /trading/snapshot
+    # -----------------------------------------------------------------------
+
+    def get_initial_snapshot(self) -> dict:
+        account = self._ensure_account()
         strategies = self.db.query(Strategy).all()
         positions = self.db.query(Position).all()
         orders = self.db.query(Order).all()
         trades = self.db.query(Trade).all()
-        risk_settings = self.db.query(RiskSetting).first()
-        if not risk_settings:
-            risk_settings = RiskSetting()
-            self.db.add(risk_settings)
-            self.db.commit()
+        risk_settings = self._ensure_risk_settings()
+        logs = self.db.query(Log).order_by(Log.time.desc()).limit(200).all()
 
-        logs = self.db.query(Log).order_by(Log.time.desc()).all()
+        # Recompute derived strategy fields before account roll-up.
+        today = self._today_utc()
+        for s in strategies:
+            self._compute_strategy_pnl(s, today)
+        self.db.commit()
+
+        self._compute_account_fields(account, positions, strategies)
 
         return {
             "account": account,
@@ -58,64 +256,229 @@ class TradingService:
             "trades": trades,
             "risk_settings": risk_settings,
             "logs": logs,
-            "intraday_series": self._build_intraday_series(account.today_pnl),
+            "intraday_series": self._build_intraday_series(),
             "simulated_clock_iso": datetime.now(timezone.utc),
         }
 
-    def tick_simulation(self):
-        """Single 1-second simulation tick."""
-        # Simplified tick logic - mark-to-market positions
-        positions = self.db.query(Position).all()
-        tick_count = 1  # In production, track tick counter
+    # -----------------------------------------------------------------------
+    # 4.2 GET /trading/account
+    # -----------------------------------------------------------------------
 
-        for pos in positions:
-            wave = math.sin((tick_count + 0) * 0.45) * 0.35
-            jitter = (random.random() - 0.485) * pos.volatility
-            raw_delta = wave * (pos.volatility * 0.4) + jitter
-            snapped_ticks = round(raw_delta / pos.tick_size)
-            delta = snapped_ticks * pos.tick_size
-            pos.ltp = max(pos.tick_size, round((pos.ltp + delta) * 100) / 100)
+    def get_account(self) -> dict:
+        account = self._ensure_account()
+        positions = self.db.query(Position).all()
+        strategies = self.db.query(Strategy).all()
+
+        today = self._today_utc()
+        for s in strategies:
+            self._compute_strategy_pnl(s, today)
+        self.db.commit()
+
+        self._compute_account_fields(account, positions, strategies)
+        return {"ok": True, "account": account}
+
+    # -----------------------------------------------------------------------
+    # 4.3 POST /trading/tick
+    # -----------------------------------------------------------------------
+
+    def tick_simulation(self) -> dict:
+        global _last_live_tick_time
+
+        positions = self.db.query(Position).all()
+        strategies = self.db.query(Strategy).all()
+        account = self._ensure_account()
+
+        is_stale = not account.broker_connected or not account.market_open
+
+        if is_stale:
+            stale_seconds = (
+                int((datetime.now(timezone.utc) - _last_live_tick_time).total_seconds())
+                if _last_live_tick_time
+                else 0
+            )
+        else:
+            # Mark-to-market: advance each position's LTP by one simulated tick.
+            for pos in positions:
+                wave = math.sin(datetime.now().timestamp() * 0.45) * 0.35
+                jitter = (random.random() - 0.485) * pos.volatility
+                raw_delta = wave * (pos.volatility * 0.4) + jitter
+                snapped_ticks = round(raw_delta / pos.tick_size)
+                delta = snapped_ticks * pos.tick_size
+                pos.ltp = max(pos.tick_size, round((pos.ltp + delta) * 100) / 100)
+            self.db.commit()
+            _last_live_tick_time = datetime.now(timezone.utc)
+            stale_seconds = 0
+
+            # Recompute strategy pnl with fresh LTPs.
+            today = self._today_utc()
+            for s in strategies:
+                self._compute_strategy_pnl(s, today)
+            self.db.commit()
+
+        self._compute_account_fields(account, positions, strategies)
+
+        risk = self._ensure_risk_settings()
+        daily_loss_limit_breached = account.today_pnl <= -abs(risk.daily_loss_limit)
+
+        tick_counter = int(datetime.now(timezone.utc).timestamp())
+
+        return {
+            "tick_counter": tick_counter,
+            "simulated_clock_iso": datetime.now(timezone.utc),
+            "positions": [
+                {"id": p.id, "ltp": p.ltp, "strategy_active": True}
+                for p in positions
+            ],
+            "strategies": [
+                {"id": s.id, "status": s.status, "today_pnl": s.today_pnl}
+                for s in strategies
+            ],
+            "account": {
+                "today_pnl": account.today_pnl,
+                "used_margin": account.used_margin,
+                "available_margin": account.available_margin,
+                "mode": account.mode,
+            },
+            "intraday_series": self._build_intraday_series(),
+            "daily_loss_limit_breached": daily_loss_limit_breached,
+            "is_stale_data": is_stale,
+            "stale_seconds": stale_seconds,
+        }
+
+    # -----------------------------------------------------------------------
+    # 4.4 POST /trading/broker/toggle
+    # -----------------------------------------------------------------------
+
+    def toggle_broker_connection(self) -> dict:
+        account = self._ensure_account()
+        account.broker_connected = not account.broker_connected
+        self.db.commit()
+        status = "restored" if account.broker_connected else "lost"
+        return {
+            "ok": True,
+            "broker_connected": account.broker_connected,
+            "message": f"Broker connection {status} (Kite Connect OMS).",
+        }
+
+    # -----------------------------------------------------------------------
+    # 4.5 POST /trading/feed/toggle-pause
+    # -----------------------------------------------------------------------
+
+    def toggle_feed_pause(self) -> dict:
+        account = self._ensure_account()
+        account.market_open = not account.market_open
+        self.db.commit()
+        feed_paused = not account.market_open
+        msg = "Market feed paused." if feed_paused else "Market feed resumed."
+        return {"ok": True, "feed_paused": feed_paused, "message": msg}
+
+    # -----------------------------------------------------------------------
+    # 4.6 POST /trading/simulate/loss-breach
+    # -----------------------------------------------------------------------
+
+    def simulate_daily_loss_breach(self) -> dict:
+        account = self._ensure_account()
+        risk = self._ensure_risk_settings()
+
+        if account.today_pnl <= -abs(risk.daily_loss_limit):
+            return {
+                "ok": False,
+                "already_breached": True,
+                "today_pnl": account.today_pnl,
+                "message": "Daily loss limit already breached.",
+            }
+
+        # Inject a loss just beyond the daily limit across strategy records so
+        # that all derived computations remain consistent.
+        breach_target = -abs(risk.daily_loss_limit) - 1250.0
+        strategies = self.db.query(Strategy).all()
+
+        if strategies:
+            # Distribute the shortfall uniformly; avoids leaving orphan today_pnl.
+            current_total = sum(s.today_pnl for s in strategies)
+            shortfall = breach_target - current_total
+            share = round(shortfall / len(strategies), 2)
+            for s in strategies:
+                s.today_pnl = round(s.today_pnl + share, 2)
+        else:
+            # No strategies — write directly to account (edge case / empty DB).
+            account.today_pnl = round(breach_target, 2)
 
         self.db.commit()
 
+        # Recompute account from updated strategy values.
+        positions = self.db.query(Position).all()
+        strategies = self.db.query(Strategy).all()
+        self._compute_account_fields(account, positions, strategies)
+
+        self._push_log(
+            "WARNING", None,
+            f"Daily loss limit breached (simulated). todayPnl=₹{account.today_pnl:,.2f}",
+        )
+
         return {
-            "tick_counter": tick_count,
-            "simulated_clock_iso": datetime.now(timezone.utc),
-            "positions": positions,
-            "daily_loss_limit_breached": False,
-            "is_stale_data": False,
-            "stale_seconds": 0,
+            "ok": True,
+            "already_breached": False,
+            "today_pnl": account.today_pnl,
         }
 
-    def toggle_broker_connection(self):
-        """Toggle broker connection."""
-        account = self.db.query(AccountBase).first()
-        if account:
-            account.broker_connected = not account.broker_connected
-            self.db.commit()
-            status = "restored" if account.broker_connected else "lost"
-            return {
-                "ok": True,
-                "broker_connected": account.broker_connected,
-                "message": f"Broker connection {status} (Kite Connect OMS).",
-            }
-        return {"ok": False, "code": "NO_ACCOUNT", "message": "Account not found."}
+    # -----------------------------------------------------------------------
+    # 4.7 POST /trading/reset-snapshot
+    # -----------------------------------------------------------------------
 
-    def toggle_feed_pause(self):
-        """Toggle market feed pause."""
-        # Simplified - in production track feed_paused state
-        return {"ok": True, "feed_paused": False, "message": "Market feed resumed."}
+    def reset_simulation_snapshot(self) -> dict:
+        """
+        Reset simulation state to initial seed:
+        - Delete all positions, orders, trades, and logs.
+        - Restore account to default capital / flags.
+        - Restore all strategies to stopped / paper / zero pnl.
+        - Restore risk settings to defaults.
+        """
+        global _last_live_tick_time
+        _last_live_tick_time = None
 
-    def simulate_daily_loss_breach(self):
-        """Simulate daily loss breach (demo only)."""
-        return {"ok": True, "already_breached": False}
+        self.db.query(Log).delete()
+        self.db.query(Trade).delete()
+        self.db.query(Order).delete()
+        self.db.query(Position).delete()
 
-    def reset_simulation_snapshot(self):
-        """Reset simulation snapshot."""
+        # Reset strategies to initial state.
+        strategies = self.db.query(Strategy).all()
+        for s in strategies:
+            s.status = "stopped"
+            s.mode = "paper"
+            s.today_pnl = 0.0
+            s.trades_today = 0
+            s.loss_limit_stopped = False
+            s.error_message = None
+
+        # Reset account.
+        account = self._ensure_account()
+        account.capital = 2500000.0
+        account.used_margin = 0.0
+        account.available_margin = 2500000.0
+        account.today_pnl = 0.0
+        account.mode = "paper"
+        account.broker_connected = True
+        account.market_open = True
+
+        # Reset risk settings to defaults.
+        risk = self._ensure_risk_settings()
+        risk.daily_loss_limit = 35000.0
+        risk.max_capital_per_strategy = 600000.0
+        risk.max_open_positions = 6
+        risk.max_order_qty = 500
+
+        self.db.commit()
+        self._push_log("INFO", None, "Simulation reset to initial seed state.")
+
         return {"ok": True, "snapshot": self.get_initial_snapshot()}
 
-    def start_strategy(self, strategy_id: str):
-        """Start a strategy."""
+    # -----------------------------------------------------------------------
+    # Strategy lifecycle
+    # -----------------------------------------------------------------------
+
+    def start_strategy(self, strategy_id: str) -> dict:
         strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy:
             return {"ok": False, "allowed": False, "reason": "Strategy not found."}
@@ -123,7 +486,10 @@ class TradingService:
         strategy.status = "running"
         strategy.loss_limit_stopped = False
         self.db.commit()
-        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" started in {strategy.mode.upper()} mode.')
+        self._push_log(
+            "INFO", strategy_id,
+            f'Strategy "{strategy.name}" started in {strategy.mode.upper()} mode.',
+        )
         return {
             "ok": True,
             "strategy_id": strategy_id,
@@ -132,180 +498,275 @@ class TradingService:
             "message": f'Strategy "{strategy.name}" started in {strategy.mode.upper()} mode.',
         }
 
-    def pause_strategy(self, strategy_id: str):
-        """Pause a strategy."""
+    def pause_strategy(self, strategy_id: str) -> dict:
         strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy or strategy.status != "running":
             return {"ok": False}
-
         strategy.status = "paused"
         self.db.commit()
         self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" paused by operator.')
         return {"ok": True}
 
-    def stop_strategy(self, strategy_id: str):
-        """Stop a strategy."""
+    def stop_strategy(self, strategy_id: str) -> dict:
         strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy:
             return {"ok": False}
-
         strategy.status = "stopped"
         self.db.commit()
         self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" stopped by operator.')
         return {"ok": True}
 
-    def acknowledge_strategy_error(self, strategy_id: str):
-        """Acknowledge strategy error."""
+    def acknowledge_strategy_error(self, strategy_id: str) -> dict:
         strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy or strategy.status != "error":
             return {"ok": False}
-
         strategy.status = "stopped"
         strategy.error_message = None
         self.db.commit()
-        self._push_log("INFO", strategy_id, f'Error acknowledged on "{strategy.name}". Status set to Stopped.')
+        self._push_log(
+            "INFO", strategy_id,
+            f'Error acknowledged on "{strategy.name}". Status set to Stopped.',
+        )
         return {"ok": True}
 
-    def set_strategy_mode(self, strategy_id: str, next_mode: str):
-        """Set strategy trading mode."""
+    def set_strategy_mode(self, strategy_id: str, next_mode: str) -> dict:
         strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy or strategy.mode == next_mode:
             return {"ok": False}
-
         strategy.mode = next_mode
         self.db.commit()
+        level = "WARNING" if next_mode == "live" else "INFO"
         self._push_log(
-            "WARNING" if next_mode == "live" else "INFO",
-            strategy_id,
-            f'Strategy "{strategy.name}" trading mode switched to {next_mode.upper()}.',
+            level, strategy_id,
+            f'Strategy "{strategy.name}" mode switched to {next_mode.upper()}.',
         )
         return {"ok": True, "strategy_id": strategy_id, "mode": next_mode}
 
-    def update_strategy_capital(self, strategy_id: str, next_capital: float):
-        """Update strategy capital."""
+    def update_strategy_capital(self, strategy_id: str, next_capital: float) -> dict:
         strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy:
             return {"ok": False, "error": "Strategy not found."}
-
         strategy.allocated_capital = next_capital
         self.db.commit()
-        self._push_log("INFO", strategy_id, f'Allocated capital for "{strategy.name}" updated to ₹{next_capital:,.2f}.')
+        self._push_log(
+            "INFO", strategy_id,
+            f'Allocated capital for "{strategy.name}" updated to ₹{next_capital:,.2f}.',
+        )
         return {"ok": True, "strategy_id": strategy_id, "allocated_capital": next_capital}
 
-    def square_off_position(self, position_id: str):
-        """Square off a position."""
+    # -----------------------------------------------------------------------
+    # Position & order actions
+    # -----------------------------------------------------------------------
+
+    def square_off_position(self, position_id: str) -> dict:
+        """
+        Square off an open position:
+        1. Compute realized PnL at current LTP.
+        2. Create a closed Trade record.
+        3. Delete the Position row.
+        4. Update strategy today_pnl and trades_today.
+        """
         pos = self.db.query(Position).filter(Position.id == position_id).first()
         if not pos:
-            return {"ok": False}
+            return {"ok": False, "message": "Position not found."}
 
-        realized_pnl = (pos.ltp - pos.avg_price) * pos.qty if pos.side == "BUY" else (pos.avg_price - pos.ltp) * pos.qty
+        exit_price = pos.ltp
+        realized_pnl = round(
+            (exit_price - pos.avg_price) * pos.qty if pos.side == "BUY"
+            else (pos.avg_price - exit_price) * pos.qty,
+            2,
+        )
 
+        # Capture before delete.
+        strategy_id = pos.strategy_id
+        symbol = pos.symbol
+        side = pos.side
+        qty = pos.qty
+        entry_time = pos.entry_time
+        avg_price = pos.avg_price
+
+        # Persist the closed trade and update strategy counters.
+        trade = self._record_trade(
+            strategy_id=strategy_id,
+            symbol=symbol,
+            side=side,
+            qty=qty,
+            entry_time=entry_time,
+            entry_price=avg_price,
+            exit_price=exit_price,
+        )
+
+        # Remove the open position.
         self.db.delete(pos)
         self.db.commit()
-        self._push_log("INFO", pos.strategy_id, f'Squared off {pos.symbol} ({pos.side} {pos.qty} qty @ ₹{pos.ltp:,.2f}). Realized P&L: ₹{realized_pnl:,.2f}.')
+
+        self._push_log(
+            "INFO", strategy_id,
+            f"Squared off {symbol} ({side} {qty} @ ₹{exit_price:,.2f}). "
+            f"Realized P&L: ₹{realized_pnl:,.2f}.",
+        )
 
         return {
             "ok": True,
             "position_id": position_id,
-            "symbol": pos.symbol,
-            "side": pos.side,
-            "qty": pos.qty,
-            "exit_price": pos.ltp,
+            "symbol": symbol,
+            "side": side,
+            "qty": qty,
+            "exit_price": exit_price,
             "realized_pnl": realized_pnl,
-            "message": f'Squared off {pos.symbol} ({pos.side} {pos.qty} qty @ ₹{pos.ltp:,.2f}). Realized P&L: ₹{realized_pnl:,.2f}.',
+            "trade_id": trade.id,
+            "message": (
+                f"Squared off {symbol} ({side} {qty} @ ₹{exit_price:,.2f}). "
+                f"Realized P&L: ₹{realized_pnl:,.2f}."
+            ),
         }
 
-    def cancel_open_order(self, order_id: str):
-        """Cancel an open order."""
+    def cancel_open_order(self, order_id: str) -> dict:
         order = self.db.query(Order).filter(Order.id == order_id).first()
         if not order or order.status != "open":
-            return {"ok": False}
-
+            return {"ok": False, "message": "Order not found or not cancellable."}
         order.status = "cancelled"
         self.db.commit()
-        self._push_log("INFO", order.strategy_id, f'Cancelled open {order.type} order {order.id}.')
+        self._push_log(
+            "INFO", order.strategy_id,
+            f"Cancelled open {order.type} order {order.id} for {order.symbol}.",
+        )
         return {
             "ok": True,
             "order_id": order_id,
             "status": order.status,
             "symbol": order.symbol,
-            "message": f'Order {order_id} for {order.symbol} cancelled.',
+            "message": f"Order {order_id} for {order.symbol} cancelled.",
         }
 
-    def submit_simulated_order(self, order_data: dict):
-        """Submit a simulated order."""
+    def submit_simulated_order(self, order_data: dict) -> dict:
+        """
+        Submit a simulated order.
+
+        MARKET orders execute immediately:
+          - If a matching open position exists (opposite side, same symbol+strategy),
+            the position is closed and a Trade record is created.
+          - Otherwise the order is recorded as executed (entry order).
+
+        LIMIT / SL orders are stored as open and require explicit cancellation or
+        a future fill event (Phase 2).
+        """
         qty = order_data.get("qty", 0)
-        max_qty = 500  # From risk settings
+        risk = self._ensure_risk_settings()
 
         if qty <= 0:
             return {"ok": False, "reason": "Invalid order quantity", "message": "Invalid order quantity."}
-        if qty > max_qty:
-            return {"ok": False, "reason": "Qty limit", "message": f"Order exceeded max order quantity (max {max_qty})."}
+        if qty > risk.max_order_qty:
+            return {
+                "ok": False,
+                "reason": "Qty limit",
+                "message": f"Order exceeded max order quantity (max {risk.max_order_qty}).",
+            }
 
         order_type = order_data.get("type", "LIMIT")
-        if order_type == "MARKET":
-            order = Order(
-                id=f"ORD-{datetime.now().strftime('%Y%m%d%H%M%S')}",
-                time=datetime.now(timezone.utc),
-                strategy_id=order_data["strategy_id"],
-                symbol=order_data["symbol"],
-                side=order_data["side"],
-                type="MARKET",
-                qty=qty,
-                price=order_data["price"],
-                status="executed",
-            )
-            self.db.add(order)
-            self.db.commit()
-            return {"ok": True, "order_id": order.id, "status": "executed", "message": "Order executed."}
+        strategy_id = order_data["strategy_id"]
+        symbol = order_data["symbol"]
+        side = order_data["side"]
+        price = order_data["price"]
 
         order = Order(
-            id=f"ORD-{datetime.now().strftime('%Y%m%d%H%M%S')}",
+            id=self._new_id("ORD"),
             time=datetime.now(timezone.utc),
-            strategy_id=order_data["strategy_id"],
-            symbol=order_data["symbol"],
-            side=order_data["side"],
+            strategy_id=strategy_id,
+            symbol=symbol,
+            side=side,
             type=order_type,
             qty=qty,
-            price=order_data["price"],
+            price=price,
             status="open",
         )
         self.db.add(order)
         self.db.commit()
-        return {"ok": True, "order_id": order.id, "status": "open", "message": "Order placed."}
 
-    def save_risk_settings(self, settings: dict):
-        """Save risk settings."""
-        risk = self.db.query(RiskSetting).first()
-        if not risk:
-            risk = RiskSetting()
-            self.db.add(risk)
+        trade_id: Optional[str] = None
 
-        risk.daily_loss_limit = settings.get("daily_loss_limit", 35000.0)
-        risk.max_capital_per_strategy = settings.get("max_capital_per_strategy", 600000.0)
-        risk.max_open_positions = settings.get("max_open_positions", 6)
-        risk.max_order_qty = settings.get("max_order_qty", 500)
-        self.db.commit()
+        if order_type == "MARKET":
+            # Determine the opposing side for a potential closing match.
+            opposite_side = "SELL" if side == "BUY" else "BUY"
+            existing_pos = (
+                self.db.query(Position)
+                .filter(
+                    Position.strategy_id == strategy_id,
+                    Position.symbol == symbol,
+                    Position.side == opposite_side,
+                )
+                .first()
+            )
 
-        return {"ok": True, "errors": {}, "message": "Updated risk parameters are active immediately across all strategies."}
+            if existing_pos:
+                # Closing an existing position.
+                close_qty = min(qty, existing_pos.qty)
+                trade = self._record_trade(
+                    strategy_id=strategy_id,
+                    symbol=symbol,
+                    side=existing_pos.side,
+                    qty=close_qty,
+                    entry_time=existing_pos.entry_time,
+                    entry_price=existing_pos.avg_price,
+                    exit_price=price,
+                )
+                trade_id = trade.id
 
-    def _push_log(self, level: str, strategy_id: Optional[str], message: str):
-        """Push a log event."""
-        log = Log(
-            id=f"LOG-{datetime.now().strftime('%Y%m%d%H%M%S')}",
-            time=datetime.now(timezone.utc),
-            level=level,
-            strategy_id=strategy_id,
-            message=message,
+                if close_qty >= existing_pos.qty:
+                    self.db.delete(existing_pos)
+                else:
+                    existing_pos.qty -= close_qty
+
+                self.db.commit()
+                self._push_log(
+                    "INFO", strategy_id,
+                    f"MARKET {side} order {order.id}: closed {close_qty} of "
+                    f"{symbol} @ ₹{price:,.2f}. Trade {trade_id}.",
+                )
+            else:
+                # Entry order — just open a new position.
+                new_pos = Position(
+                    id=self._new_id("POS"),
+                    symbol=symbol,
+                    strategy_id=strategy_id,
+                    side=side,
+                    qty=qty,
+                    avg_price=price,
+                    ltp=price,
+                    entry_time=datetime.now(timezone.utc),
+                )
+                self.db.add(new_pos)
+                self.db.commit()
+                self._push_log(
+                    "INFO", strategy_id,
+                    f"MARKET {side} order {order.id}: opened position {new_pos.id} "
+                    f"in {symbol} @ ₹{price:,.2f}.",
+                )
+
+            order.status = "executed"
+            self.db.commit()
+            return {"ok": True, "order_id": order.id, "status": "executed", "trade_id": trade_id, "message": "Order executed."}
+
+        # LIMIT / SL — stored as open, nothing else to do now.
+        self._push_log(
+            "INFO", strategy_id,
+            f"{order_type} {side} order {order.id} placed for {symbol} @ ₹{price:,.2f}.",
         )
-        self.db.add(log)
-        self.db.commit()
+        return {"ok": True, "order_id": order.id, "status": "open", "trade_id": None, "message": "Order placed."}
 
-    def _build_intraday_series(self, current_pnl: float):
-        """Build intraday P&L series."""
-        anchors = [
-            {"time": "09:15", "pnl": 0},
-            {"time": "09:30", "pnl": 1420.0},
-            {"time": "14:18", "pnl": current_pnl},
-        ]
-        return anchors
+    # -----------------------------------------------------------------------
+    # Risk settings
+    # -----------------------------------------------------------------------
+
+    def save_risk_settings(self, settings: dict) -> dict:
+        risk = self._ensure_risk_settings()
+        risk.daily_loss_limit = settings.get("daily_loss_limit", risk.daily_loss_limit)
+        risk.max_capital_per_strategy = settings.get("max_capital_per_strategy", risk.max_capital_per_strategy)
+        risk.max_open_positions = settings.get("max_open_positions", risk.max_open_positions)
+        risk.max_order_qty = settings.get("max_order_qty", risk.max_order_qty)
+        self.db.commit()
+        return {
+            "ok": True,
+            "errors": {},
+            "message": "Updated risk parameters are active immediately across all strategies.",
+        }

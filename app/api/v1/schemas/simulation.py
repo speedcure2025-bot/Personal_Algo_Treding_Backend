@@ -4,7 +4,12 @@ from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel
 
-from app.api.v1.schemas.trading import PositionBase, StrategyBase, Account, IntradayPoint
+from app.api.v1.schemas.trading import (
+    PositionSchema as PositionBase,
+    StrategySchema as StrategyBase,
+    AccountSchema as Account,
+    IntradayPointSchema as IntradayPoint,
+)
 
 
 class TickResponse(BaseModel):
