@@ -79,10 +79,12 @@ class LoginRequest(BaseModel):
 
 class LoginResponse(BaseModel):
     ok: bool
-    stage: str  # "mfa_required" | "authenticated"
+    stage: Optional[str] = None  # "mfa_required" | "authenticated" on success
     challenge: Optional[ChallengeBase] = None
     session: Optional[SessionBase] = None
     user: Optional[PublicUser] = None
+    code: Optional[str] = None
+    message: Optional[str] = None
 
 
 class VerifyMfaRequest(BaseModel):
@@ -94,6 +96,9 @@ class VerifyMfaResponse(BaseModel):
     ok: bool
     session: Optional[SessionBase] = None
     user: Optional[PublicUser] = None
+    code: Optional[str] = None
+    message: Optional[str] = None
+    attempts_remaining: Optional[int] = None
 
 
 class VerifyRecoveryCodeRequest(BaseModel):
