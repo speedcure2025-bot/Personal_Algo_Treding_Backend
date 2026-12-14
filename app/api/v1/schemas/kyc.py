@@ -1,11 +1,33 @@
-"""KYC schemas."""
+"""KYC schemas — camelCase aliases to match frontend contract."""
 
 from datetime import datetime
 from typing import List, Optional
+
 from pydantic import BaseModel, Field
+from pydantic.alias_generators import to_camel
 
 
-class KycDocument(BaseModel):
+def _camel(s: str) -> str:
+    """Convert snake_case to camelCase."""
+    parts = s.split("_")
+    return parts[0] + "".join(p.capitalize() for p in parts[1:])
+
+
+class _CamelModel(BaseModel):
+    """Base model that serialises to camelCase for the frontend."""
+
+    model_config = {
+        "alias_generator": _camel,
+        "populate_by_name": True,
+        "from_attributes": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Sub-models (used in profile responses)
+# ---------------------------------------------------------------------------
+
+class KycDocument(_CamelModel):
     id: str
     category: str  # identity | address | bank
     document_type: str
@@ -19,7 +41,7 @@ class KycDocument(BaseModel):
     synthetic: bool = False
 
 
-class PersonalDetails(BaseModel):
+class PersonalDetails(_CamelModel):
     full_name: str
     date_of_birth: str
     email: str
@@ -27,14 +49,17 @@ class PersonalDetails(BaseModel):
     country_of_residence: str = "IN"
     nationality: str = "IN"
     residential_address: str
+    saved_at: Optional[str] = None
 
 
-class IdentityDetails(BaseModel):
+class IdentityDetails(_CamelModel):
     document_type: str  # PAN_CARD | PASSPORT | DRIVING_LICENCE | OTHER_ID
     document_number: str
+    document_id: Optional[str] = None
+    saved_at: Optional[str] = None
 
 
-class AddressDetails(BaseModel):
+class AddressDetails(_CamelModel):
     line1: str
     line2: Optional[str] = ""
     city: str
@@ -42,22 +67,33 @@ class AddressDetails(BaseModel):
     postal_code: str
     country: str = "IN"
     proof_type: str  # UTILITY_BILL | RENTAL_AGREEMENT | PROPERTY_TAX | BANK_STATEMENT
+    proof_document_id: Optional[str] = None
+    saved_at: Optional[str] = None
 
 
-class BankDetails(BaseModel):
+class BankDetails(_CamelModel):
     account_holder_name: str
     bank_name: str
     account_number: str
     ifsc: str
     account_type: str  # SAVINGS | CURRENT
+    proof_document_id: Optional[str] = None
+    saved_at: Optional[str] = None
 
 
-class Declarations(BaseModel):
+class Declarations(_CamelModel):
     accepted: bool
     terms_accepted: bool
+    accepted_at: Optional[str] = None
 
 
-class KycProfile(BaseModel):
+class SubmissionInfo(_CamelModel):
+    reference: str
+    submitted_at: str
+    version: int
+
+
+class KycProfile(_CamelModel):
     id: str
     status: str
     personal_details: Optional[PersonalDetails] = None
@@ -66,34 +102,18 @@ class KycProfile(BaseModel):
     bank_details: Optional[BankDetails] = None
     documents: List[KycDocument] = []
     declarations: Optional[Declarations] = None
-    submission: Optional[dict] = None
+    submission: Optional[SubmissionInfo] = None
     review: Optional[dict] = None
     resubmission_count: int = 0
     timeline: List[dict] = []
     updated_at: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
 
+# ---------------------------------------------------------------------------
+# Request schemas (accept camelCase from frontend)
+# ---------------------------------------------------------------------------
 
-class KycStatus(BaseModel):
-    ok: bool
-    status: str
-    submission: Optional[dict] = None
-    review: Optional[dict] = None
-    completion_percent: int
-
-
-class KycTimelineEvent(BaseModel):
-    id: str
-    at: datetime
-    type: str
-    label: str
-    detail: Optional[str] = None
-    tone: str
-
-
-class SavePersonalDetailsRequest(BaseModel):
+class SavePersonalDetailsRequest(_CamelModel):
     full_name: str
     date_of_birth: str
     email: str
@@ -103,12 +123,12 @@ class SavePersonalDetailsRequest(BaseModel):
     residential_address: str
 
 
-class SaveIdentityDetailsRequest(BaseModel):
+class SaveIdentityDetailsRequest(_CamelModel):
     document_type: str
     document_number: str
 
 
-class SaveAddressDetailsRequest(BaseModel):
+class SaveAddressDetailsRequest(_CamelModel):
     line1: str
     line2: Optional[str] = ""
     city: str
@@ -118,7 +138,7 @@ class SaveAddressDetailsRequest(BaseModel):
     proof_type: str
 
 
-class SaveBankDetailsRequest(BaseModel):
+class SaveBankDetailsRequest(_CamelModel):
     account_holder_name: str
     bank_name: str
     account_number: str
@@ -126,16 +146,46 @@ class SaveBankDetailsRequest(BaseModel):
     account_type: str
 
 
-class UploadDocumentRequest(BaseModel):
+class UploadDocumentRequest(_CamelModel):
     document_type: str
     category: Optional[str] = None  # identity | address | bank
 
 
-class SubmitKycRequest(BaseModel):
+class SubmitKycRequest(_CamelModel):
     declarations: Declarations
 
 
-class SubmitKycResponse(BaseModel):
+class DemoReviewOutcomeRequest(_CamelModel):
+    outcome: str  # APPROVED | ACTION_REQUIRED | REJECTED
+    payload: Optional[dict] = None
+
+
+class DemoResetKycRequest(_CamelModel):
+    default_email: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Response schemas
+# ---------------------------------------------------------------------------
+
+class KycStatus(_CamelModel):
+    ok: bool
+    status: str
+    submission: Optional[SubmissionInfo] = None
+    review: Optional[dict] = None
+    completion_percent: int
+
+
+class KycTimelineEvent(_CamelModel):
+    id: str
+    at: datetime
+    type: str
+    label: str
+    detail: Optional[str] = None
+    tone: str
+
+
+class SubmitKycResponse(_CamelModel):
     ok: bool
     profile: Optional[KycProfile] = None
     reference: Optional[str] = None
@@ -143,16 +193,7 @@ class SubmitKycResponse(BaseModel):
     declarations_ok: Optional[bool] = None
 
 
-class DemoReviewOutcomeRequest(BaseModel):
-    outcome: str  # APPROVED | ACTION_REQUIRED | REJECTED
-    payload: Optional[dict] = None
-
-
-class DemoResetKycRequest(BaseModel):
-    default_email: Optional[str] = None
-
-
-class ErrorResponse(BaseModel):
+class ErrorResponse(_CamelModel):
     ok: bool = False
     code: str
     message: str
