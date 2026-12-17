@@ -7,6 +7,7 @@ from app.api.v1.endpoints import (
     kyc,
     security,
     trading,
+    strategies,
     positions,
     orders,
     risk,
@@ -31,6 +32,9 @@ api_router.include_router(security.router, prefix="/security", tags=["security"]
 
 # Trading Engine & Market Data (includes strategy lifecycle routes)
 api_router.include_router(trading.router, prefix="/trading", tags=["trading"])
+
+# Strategies
+api_router.include_router(strategies.router, prefix="/strategies", tags=["strategies"])
 
 # Positions & Orders
 api_router.include_router(positions.router, prefix="/positions", tags=["positions"])

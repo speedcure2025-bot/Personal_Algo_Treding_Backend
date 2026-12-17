@@ -7,6 +7,7 @@ from app.api.deps import get_db, get_current_user
 from app.api.v1.schemas.risk import (
     RiskSettingsRequest,
     RiskSettingsResponse,
+    RiskSettingsGetResponse,
     DailyLossLimitCheck,
     DailyLossLimitResult,
     MaxOpenPositionsCheck,
@@ -28,6 +29,15 @@ router = APIRouter()
 
 def get_risk_service(db: Session = Depends(get_db)) -> RiskService:
     return RiskService(db)
+
+
+@router.get("/settings", response_model=dict, tags=["risk"])
+def get_risk_settings(
+    risk_service: RiskService = Depends(get_risk_service),
+    current_user=Depends(get_current_user),
+):
+    """Get current risk settings."""
+    return risk_service.get_risk_settings()
 
 
 @router.post("/settings", response_model=dict, tags=["risk"])

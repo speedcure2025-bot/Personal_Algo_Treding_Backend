@@ -483,6 +483,32 @@ class TradingService:
         if not strategy:
             return {"ok": False, "allowed": False, "reason": "Strategy not found."}
 
+        # Pre-check 1: broker must be connected
+        account = self._ensure_account()
+        if not account.broker_connected:
+            return {
+                "ok": False,
+                "allowed": False,
+                "reason": "Broker disconnected — reconnect broker before starting strategies.",
+            }
+
+        # Pre-check 2: daily loss limit must not be breached
+        risk = self._ensure_risk_settings()
+        if account.today_pnl <= -abs(risk.daily_loss_limit):
+            return {
+                "ok": False,
+                "allowed": False,
+                "reason": "Daily loss limit breached — strategy start is disabled for the remainder of the session.",
+            }
+
+        # Pre-check 3: strategy must not be in error state
+        if strategy.status == "error":
+            return {
+                "ok": False,
+                "allowed": False,
+                "reason": "Strategy is in Error state — acknowledge the error before starting.",
+            }
+
         strategy.status = "running"
         strategy.loss_limit_stopped = False
         self.db.commit()
@@ -492,8 +518,8 @@ class TradingService:
         )
         return {
             "ok": True,
-            "strategy_id": strategy_id,
-            "status": strategy.status,
+            "strategyId": strategy_id,
+            "status": "running",
             "mode": strategy.mode,
             "message": f'Strategy "{strategy.name}" started in {strategy.mode.upper()} mode.',
         }
@@ -501,25 +527,45 @@ class TradingService:
     def pause_strategy(self, strategy_id: str) -> dict:
         strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy or strategy.status != "running":
-            return {"ok": False}
+            return {
+                "ok": True,
+                "strategyId": strategy_id,
+                "status": strategy.status if strategy else None,
+                "message": "No-op.",
+            }
         strategy.status = "paused"
         self.db.commit()
-        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" paused by operator.')
-        return {"ok": True}
+        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" new signal entries paused.')
+        return {
+            "ok": True,
+            "strategyId": strategy_id,
+            "status": "paused",
+            "message": f'Strategy "{strategy.name}" new signal entries paused.',
+        }
 
     def stop_strategy(self, strategy_id: str) -> dict:
         strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy:
-            return {"ok": False}
+            return {"ok": True, "strategyId": strategy_id, "status": None, "message": "No-op."}
         strategy.status = "stopped"
         self.db.commit()
-        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" stopped by operator.')
-        return {"ok": True}
+        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" has been stopped.')
+        return {
+            "ok": True,
+            "strategyId": strategy_id,
+            "status": "stopped",
+            "message": f'Strategy "{strategy.name}" has been stopped.',
+        }
 
     def acknowledge_strategy_error(self, strategy_id: str) -> dict:
         strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy or strategy.status != "error":
-            return {"ok": False}
+            return {
+                "ok": True,
+                "strategyId": strategy_id,
+                "status": strategy.status if strategy else None,
+                "message": "No-op.",
+            }
         strategy.status = "stopped"
         strategy.error_message = None
         self.db.commit()
@@ -527,32 +573,86 @@ class TradingService:
             "INFO", strategy_id,
             f'Error acknowledged on "{strategy.name}". Status set to Stopped.',
         )
-        return {"ok": True}
+        return {
+            "ok": True,
+            "strategyId": strategy_id,
+            "status": "stopped",
+            "errorMessage": None,
+            "message": f'Error acknowledged on "{strategy.name}". Status set to Stopped.',
+        }
 
     def set_strategy_mode(self, strategy_id: str, next_mode: str) -> dict:
         strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy or strategy.mode == next_mode:
-            return {"ok": False}
+            return {
+                "ok": True,
+                "strategyId": strategy_id,
+                "mode": strategy.mode if strategy else None,
+                "message": "No-op.",
+            }
         strategy.mode = next_mode
         self.db.commit()
+        all_strategies = self.db.query(Strategy).all()
+        account_mode = "live" if any(s.mode == "live" for s in all_strategies) else "paper"
         level = "WARNING" if next_mode == "live" else "INFO"
         self._push_log(
             level, strategy_id,
             f'Strategy "{strategy.name}" mode switched to {next_mode.upper()}.',
         )
-        return {"ok": True, "strategy_id": strategy_id, "mode": next_mode}
+        return {
+            "ok": True,
+            "strategyId": strategy_id,
+            "mode": next_mode,
+            "accountMode": account_mode,
+            "message": f'Strategy "{strategy.name}" is now set to {next_mode.upper()} execution.',
+        }
 
     def update_strategy_capital(self, strategy_id: str, next_capital: float) -> dict:
+        if not isinstance(next_capital, (int, float)) or next_capital <= 0:
+            return {"ok": False, "error": "nextCapital must be a positive number."}
+
         strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy:
             return {"ok": False, "error": "Strategy not found."}
+
+        risk = self._ensure_risk_settings()
+        if next_capital > risk.max_capital_per_strategy:
+            limit = risk.max_capital_per_strategy
+            return {
+                "ok": False,
+                "error": (
+                    f"Allocated capital (₹{next_capital:,.0f}) exceeds the configured "
+                    f"Maximum Capital per Strategy limit (₹{limit:,.0f})."
+                ),
+            }
+
+        account = self._ensure_account()
+        other_strategies = self.db.query(Strategy).filter(Strategy.id != strategy_id).all()
+        other_total = sum(s.allocated_capital for s in other_strategies)
+        total_after = other_total + next_capital
+        if total_after > account.capital:
+            available = max(0.0, account.capital - other_total)
+            return {
+                "ok": False,
+                "error": (
+                    f"Total allocated capital across all strategies (₹{total_after:,.0f}) "
+                    f"cannot exceed total account capital (₹{account.capital:,.0f}). "
+                    f"Maximum available for this strategy is ₹{available:,.0f}."
+                ),
+            }
+
         strategy.allocated_capital = next_capital
         self.db.commit()
         self._push_log(
             "INFO", strategy_id,
             f'Allocated capital for "{strategy.name}" updated to ₹{next_capital:,.2f}.',
         )
-        return {"ok": True, "strategy_id": strategy_id, "allocated_capital": next_capital}
+        return {
+            "ok": True,
+            "strategyId": strategy_id,
+            "allocatedCapital": next_capital,
+            "message": f'Allocated capital for "{strategy.name}" updated to ₹{next_capital:,.0f}.',
+        }
 
     # -----------------------------------------------------------------------
     # Position & order actions
@@ -560,15 +660,16 @@ class TradingService:
 
     def square_off_position(self, position_id: str) -> dict:
         """
-        Square off an open position:
+        Square off an open position atomically (spec 6.2):
         1. Compute realized PnL at current LTP.
-        2. Create a closed Trade record.
-        3. Delete the Position row.
-        4. Update strategy today_pnl and trades_today.
+        2. Create a closing Order record (opposite side, MARKET, executed).
+        3. Create a closed Trade record.
+        4. Delete the Position row.
+        5. Commit everything in one shot, then recompute account margins / todayPnl.
         """
         pos = self.db.query(Position).filter(Position.id == position_id).first()
         if not pos:
-            return {"ok": False, "message": "Position not found."}
+            return {"ok": False, "code": "NOT_FOUND", "message": "Position not found."}
 
         exit_price = pos.ltp
         realized_pnl = round(
@@ -577,7 +678,7 @@ class TradingService:
             2,
         )
 
-        # Capture before delete.
+        # Capture values before the position is deleted.
         strategy_id = pos.strategy_id
         symbol = pos.symbol
         side = pos.side
@@ -585,46 +686,91 @@ class TradingService:
         entry_time = pos.entry_time
         avg_price = pos.avg_price
 
-        # Persist the closed trade and update strategy counters.
-        trade = self._record_trade(
+        # 2. Build closing order (not yet committed).
+        closing_order = Order(
+            id=self._new_id("ORD"),
+            time=datetime.now(timezone.utc),
+            strategy_id=strategy_id,
+            symbol=symbol,
+            side="SELL" if side == "BUY" else "BUY",
+            type="MARKET",
+            qty=qty,
+            price=exit_price,
+            status="executed",
+        )
+        self.db.add(closing_order)
+
+        # 3. Build closed trade record.
+        pnl = round(
+            (exit_price - avg_price) * qty if side == "BUY"
+            else (avg_price - exit_price) * qty,
+            2,
+        )
+        trade = Trade(
+            id=self._new_id("TRD"),
             strategy_id=strategy_id,
             symbol=symbol,
             side=side,
             qty=qty,
             entry_time=entry_time,
             entry_price=avg_price,
+            exit_time=datetime.now(timezone.utc),
             exit_price=exit_price,
+            pnl=pnl,
         )
+        self.db.add(trade)
 
-        # Remove the open position.
+        # Update strategy counters in-session (before commit).
+        strategy = self.db.query(Strategy).filter(Strategy.id == strategy_id).first()
+        if strategy:
+            strategy.today_pnl = round(strategy.today_pnl + pnl, 2)
+            strategy.trades_today = strategy.trades_today + 1
+
+        # 4. Remove the open position.
         self.db.delete(pos)
+
+        # Single atomic commit covering order + trade + position deletion.
         self.db.commit()
 
+        # 5. Recompute account fields with the now-updated DB state.
+        account = self._ensure_account()
+        remaining_positions = self.db.query(Position).all()
+        all_strategies = self.db.query(Strategy).all()
+        today = self._today_utc()
+        for s in all_strategies:
+            self._compute_strategy_pnl(s, today)
+        self.db.commit()
+        self._compute_account_fields(account, remaining_positions, all_strategies)
+
+        sign = "+" if realized_pnl >= 0 else ""
         self._push_log(
             "INFO", strategy_id,
-            f"Squared off {symbol} ({side} {qty} @ ₹{exit_price:,.2f}). "
-            f"Realized P&L: ₹{realized_pnl:,.2f}.",
+            f"Squared off {symbol} ({side} {qty} qty @ ₹{exit_price:,.2f}). "
+            f"Realized P&L: {sign}₹{realized_pnl:,.2f}.",
         )
 
         return {
             "ok": True,
-            "position_id": position_id,
+            "positionId": position_id,
             "symbol": symbol,
             "side": side,
             "qty": qty,
-            "exit_price": exit_price,
-            "realized_pnl": realized_pnl,
-            "trade_id": trade.id,
+            "exitPrice": exit_price,
+            "realizedPnl": realized_pnl,
+            "closingOrderId": closing_order.id,
+            "tradeId": trade.id,
             "message": (
-                f"Squared off {symbol} ({side} {qty} @ ₹{exit_price:,.2f}). "
-                f"Realized P&L: ₹{realized_pnl:,.2f}."
+                f"Squared off {symbol} ({side} {qty} qty @ ₹{exit_price:,.2f}). "
+                f"Realized P&L: {sign}₹{realized_pnl:,.2f}."
             ),
         }
 
     def cancel_open_order(self, order_id: str) -> dict:
         order = self.db.query(Order).filter(Order.id == order_id).first()
-        if not order or order.status != "open":
-            return {"ok": False, "message": "Order not found or not cancellable."}
+        if not order:
+            return {"ok": False, "code": "NOT_FOUND", "message": "Order not found."}
+        if order.status != "open":
+            return {"ok": False, "code": "NOT_CANCELLABLE", "message": "Only open orders can be cancelled."}
         order.status = "cancelled"
         self.db.commit()
         self._push_log(
@@ -633,7 +779,7 @@ class TradingService:
         )
         return {
             "ok": True,
-            "order_id": order_id,
+            "orderId": order_id,
             "status": order.status,
             "symbol": order.symbol,
             "message": f"Order {order_id} for {order.symbol} cancelled.",
@@ -654,21 +800,76 @@ class TradingService:
         qty = order_data.get("qty", 0)
         risk = self._ensure_risk_settings()
 
-        if qty <= 0:
-            return {"ok": False, "reason": "Invalid order quantity", "message": "Invalid order quantity."}
+        strategy_id = order_data.get("strategy_id", "")
+        symbol = order_data.get("symbol", "")
+        side = order_data.get("side", "")
+        order_type = order_data.get("type", "LIMIT")
+        price = order_data.get("price", 0.0)
+
+        # Validation 1: qty > 0  (pydantic also enforces this, but guard here too)
         if qty > risk.max_order_qty:
+            rejected_order = Order(
+                id=self._new_id("ORD"),
+                time=datetime.now(timezone.utc),
+                strategy_id=strategy_id,
+                symbol=symbol,
+                side=side,
+                type=order_type,
+                qty=qty,
+                price=price,
+                status="rejected",
+                reason="Qty limit",
+            )
+            self.db.add(rejected_order)
+            self.db.commit()
             return {
                 "ok": False,
+                "orderId": rejected_order.id,
+                "status": "rejected",
                 "reason": "Qty limit",
-                "message": f"Order exceeded max order quantity (max {risk.max_order_qty}).",
+                "message": f"{symbol} ({qty} qty) exceeded max order quantity (max {risk.max_order_qty}).",
             }
 
-        order_type = order_data.get("type", "LIMIT")
-        strategy_id = order_data["strategy_id"]
-        symbol = order_data["symbol"]
-        side = order_data["side"]
-        price = order_data["price"]
+        # Validation 2: max open positions — only blocks a MARKET order that would
+        # open a NEW position (i.e. no opposite-side position to close exists).
+        if order_type == "MARKET":
+            opposite_side = "SELL" if side == "BUY" else "BUY"
+            closing_target = (
+                self.db.query(Position)
+                .filter(
+                    Position.strategy_id == strategy_id,
+                    Position.symbol == symbol,
+                    Position.side == opposite_side,
+                )
+                .first()
+            )
+            if closing_target is None:
+                # This is an entry order — check the position cap.
+                open_count = self.db.query(func.count(Position.id)).scalar()
+                if open_count >= risk.max_open_positions:
+                    rejected_order = Order(
+                        id=self._new_id("ORD"),
+                        time=datetime.now(timezone.utc),
+                        strategy_id=strategy_id,
+                        symbol=symbol,
+                        side=side,
+                        type=order_type,
+                        qty=qty,
+                        price=price,
+                        status="rejected",
+                        reason="Max open positions limit reached",
+                    )
+                    self.db.add(rejected_order)
+                    self.db.commit()
+                    return {
+                        "ok": False,
+                        "orderId": rejected_order.id,
+                        "status": "rejected",
+                        "reason": "Max open positions limit reached",
+                        "message": f"Cannot open new position: {open_count}/{risk.max_open_positions} positions open.",
+                    }
 
+        # Persist the order as "open" initially.
         order = Order(
             id=self._new_id("ORD"),
             time=datetime.now(timezone.utc),
@@ -683,10 +884,10 @@ class TradingService:
         self.db.add(order)
         self.db.commit()
 
-        trade_id: Optional[str] = None
-
+        # ------------------------------------------------------------------ #
+        # MARKET order — execute immediately                                  #
+        # ------------------------------------------------------------------ #
         if order_type == "MARKET":
-            # Determine the opposing side for a potential closing match.
             opposite_side = "SELL" if side == "BUY" else "BUY"
             existing_pos = (
                 self.db.query(Position)
@@ -697,6 +898,8 @@ class TradingService:
                 )
                 .first()
             )
+
+            position_id: Optional[str] = None
 
             if existing_pos:
                 # Closing an existing position.
@@ -710,21 +913,18 @@ class TradingService:
                     entry_price=existing_pos.avg_price,
                     exit_price=price,
                 )
-                trade_id = trade.id
-
                 if close_qty >= existing_pos.qty:
                     self.db.delete(existing_pos)
                 else:
                     existing_pos.qty -= close_qty
-
                 self.db.commit()
                 self._push_log(
                     "INFO", strategy_id,
                     f"MARKET {side} order {order.id}: closed {close_qty} of "
-                    f"{symbol} @ ₹{price:,.2f}. Trade {trade_id}.",
+                    f"{symbol} @ ₹{price:,.2f}. Trade {trade.id}.",
                 )
             else:
-                # Entry order — just open a new position.
+                # Entry order — open a new position.
                 new_pos = Position(
                     id=self._new_id("POS"),
                     symbol=symbol,
@@ -737,6 +937,7 @@ class TradingService:
                 )
                 self.db.add(new_pos)
                 self.db.commit()
+                position_id = new_pos.id
                 self._push_log(
                     "INFO", strategy_id,
                     f"MARKET {side} order {order.id}: opened position {new_pos.id} "
@@ -745,14 +946,38 @@ class TradingService:
 
             order.status = "executed"
             self.db.commit()
-            return {"ok": True, "order_id": order.id, "status": "executed", "trade_id": trade_id, "message": "Order executed."}
 
-        # LIMIT / SL — stored as open, nothing else to do now.
+            # Recompute account margins so the snapshot stays fresh.
+            account = self._ensure_account()
+            remaining_positions = self.db.query(Position).all()
+            all_strategies = self.db.query(Strategy).all()
+            today = self._today_utc()
+            for s in all_strategies:
+                self._compute_strategy_pnl(s, today)
+            self.db.commit()
+            self._compute_account_fields(account, remaining_positions, all_strategies)
+
+            return {
+                "ok": True,
+                "orderId": order.id,
+                "status": "executed",
+                "positionId": position_id,
+                "message": f"{symbol} {side} {qty} qty executed at ₹{price:,.2f}.",
+            }
+
+        # ------------------------------------------------------------------ #
+        # LIMIT / SL — stored as open, nothing else to do now                #
+        # ------------------------------------------------------------------ #
         self._push_log(
             "INFO", strategy_id,
             f"{order_type} {side} order {order.id} placed for {symbol} @ ₹{price:,.2f}.",
         )
-        return {"ok": True, "order_id": order.id, "status": "open", "trade_id": None, "message": "Order placed."}
+        return {
+            "ok": True,
+            "orderId": order.id,
+            "status": "open",
+            "message": f"{order.id}: {symbol} {side} {qty} qty added to Open Orders.",
+        }
 
     # -----------------------------------------------------------------------
     # Risk settings

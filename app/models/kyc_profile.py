@@ -1,7 +1,6 @@
 """KYC profile model."""
 
-from sqlalchemy import Boolean, Column, DateTime, func, Integer, String, Text
-from sqlalchemy.dialects.postgresql import JSON
+from sqlalchemy import Boolean, Column, DateTime, func, Integer, JSON, String, Text
 import uuid
 
 from app.db.base import Base

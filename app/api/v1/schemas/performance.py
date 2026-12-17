@@ -1,8 +1,8 @@
-"""Performance & trade log schemas."""
+"""Performance & trade log schemas — Section 8."""
 
 from datetime import datetime
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from app.api.v1.schemas.trading import TradeSchema as TradeBase
 
@@ -10,21 +10,16 @@ from app.api.v1.schemas.trading import TradeSchema as TradeBase
 class TradeFilterRequest(BaseModel):
     start_date: Optional[datetime] = None
     end_date: Optional[datetime] = None
+    range_id: Optional[str] = None          # today | 1w | 1m | 3m | 1y | all
+    reference_date: Optional[str] = None
     strategy_id: Optional[str] = None
     symbol: Optional[str] = None
-    pnl_outcome: str = "all"  # all | profit | loss
-
-
-class TradeListResponse(BaseModel):
-    ok: bool
-    trades: List[TradeBase] = []
-    count: int = 0
-    filters_applied: Optional[dict] = None
+    pnl_outcome: str = "all"               # all | profit | loss
 
 
 class FilterTradesByRangeRequest(BaseModel):
-    trades: List[TradeBase]
-    range_id: str  # today | 1w | 1m | 3m | 1y | all
+    trades: List[dict]
+    range_id: str                           # today | 1w | 1m | 3m | 1y | all
     reference_date: str
 
 
@@ -32,34 +27,28 @@ class PositionPnLRequest(BaseModel):
     position: dict
 
 
-class PositionPnLResponse(BaseModel):
-    pnl: float
-
-
 class UsedMarginRequest(BaseModel):
     positions: List[dict]
-
-
-class UsedMarginResponse(BaseModel):
-    used_margin: float
 
 
 class StrategyIntradayMetricsRequest(BaseModel):
     strategies: List[dict]
     positions: List[dict]
-    trades: List[TradeBase]
+    trades: List[dict]
     reference_date: str
 
 
 class PerformanceChartDataRequest(BaseModel):
-    trades: List[TradeBase]
+    all_trades: List[dict]
+    range_trades: List[dict]
     range_id: str
+    session_opening_capital: float
     reference_date: str
 
 
 class StrategyPerformanceStatsRequest(BaseModel):
     strategies: List[dict]
-    trades: List[TradeBase]
+    trades: List[dict]
 
 
 class ErrorResponse(BaseModel):

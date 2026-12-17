@@ -1,19 +1,9 @@
-"""Dashboard & market overview endpoints."""
+"""Dashboard & market overview endpoints — Section 9."""
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_user
-from app.api.v1.schemas.dashboard import (
-    DashboardSummary,
-    IntradayPnLResponse,
-    StrategiesListResponse,
-    RiskSummaryResponse,
-    PositionsListResponse,
-    LatestAlertsResponse,
-    ModeBadgeResponse,
-    ErrorResponse,
-)
 from app.services.dashboard_service import DashboardService
 
 router = APIRouter()
@@ -23,64 +13,92 @@ def get_dashboard_service(db: Session = Depends(get_db)) -> DashboardService:
     return DashboardService(db)
 
 
+# ---------------------------------------------------------------------------
+# 9.1 GET /dashboard/summary
+# ---------------------------------------------------------------------------
+
 @router.get("/summary", response_model=dict, tags=["dashboard"])
 def get_summary(
-    dashboard_service: DashboardService = Depends(get_dashboard_service),
+    service: DashboardService = Depends(get_dashboard_service),
     current_user=Depends(get_current_user),
 ):
-    """Get dashboard account summary."""
-    return dashboard_service.get_summary()
+    """Dashboard account summary — capital, margins, today P&L, running strategies."""
+    return service.get_summary()
 
+
+# ---------------------------------------------------------------------------
+# 9.2 GET /dashboard/intraday-pnl
+# ---------------------------------------------------------------------------
 
 @router.get("/intraday-pnl", response_model=dict, tags=["dashboard"])
 def get_intraday_pnl(
-    dashboard_service: DashboardService = Depends(get_dashboard_service),
+    service: DashboardService = Depends(get_dashboard_service),
     current_user=Depends(get_current_user),
 ):
-    """Get intraday P&L series."""
-    return dashboard_service.get_intraday_pnl()
+    """Intraday cumulative P&L series built from actual closed trades + open positions."""
+    return service.get_intraday_pnl()
 
+
+# ---------------------------------------------------------------------------
+# 9.3 GET /dashboard/strategies
+# ---------------------------------------------------------------------------
 
 @router.get("/strategies", response_model=dict, tags=["dashboard"])
 def get_strategies(
-    dashboard_service: DashboardService = Depends(get_dashboard_service),
+    service: DashboardService = Depends(get_dashboard_service),
     current_user=Depends(get_current_user),
 ):
-    """Get strategies for dashboard."""
-    return dashboard_service.get_strategies()
+    """Strategy summary list for the dashboard table."""
+    return service.get_strategies()
 
+
+# ---------------------------------------------------------------------------
+# 9.4 GET /dashboard/risk-summary
+# ---------------------------------------------------------------------------
 
 @router.get("/risk-summary", response_model=dict, tags=["dashboard"])
 def get_risk_summary(
-    dashboard_service: DashboardService = Depends(get_dashboard_service),
+    service: DashboardService = Depends(get_dashboard_service),
     current_user=Depends(get_current_user),
 ):
-    """Get risk summary."""
-    return dashboard_service.get_risk_summary()
+    """Risk usage metrics — loss pct, position utilisation, capital allocation."""
+    return service.get_risk_summary()
 
+
+# ---------------------------------------------------------------------------
+# 9.5 GET /dashboard/positions
+# ---------------------------------------------------------------------------
 
 @router.get("/positions", response_model=dict, tags=["dashboard"])
 def get_positions(
-    dashboard_service: DashboardService = Depends(get_dashboard_service),
+    service: DashboardService = Depends(get_dashboard_service),
     current_user=Depends(get_current_user),
 ):
-    """Get open positions."""
-    return dashboard_service.get_positions()
+    """Open positions for the dashboard positions card."""
+    return service.get_positions()
 
+
+# ---------------------------------------------------------------------------
+# 9.6 GET /dashboard/latest-alerts
+# ---------------------------------------------------------------------------
 
 @router.get("/latest-alerts", response_model=dict, tags=["dashboard"])
 def get_latest_alerts(
-    dashboard_service: DashboardService = Depends(get_dashboard_service),
+    service: DashboardService = Depends(get_dashboard_service),
     current_user=Depends(get_current_user),
 ):
-    """Get latest alert log entries."""
-    return dashboard_service.get_latest_alerts()
+    """Latest 5 operational log entries, newest first."""
+    return service.get_latest_alerts()
 
 
-@router.get("/mode", response_model=dict, tags=["dashboard"])
-def get_mode(
-    dashboard_service: DashboardService = Depends(get_dashboard_service),
+# ---------------------------------------------------------------------------
+# 9.7 GET /dashboard/feed-health
+# ---------------------------------------------------------------------------
+
+@router.get("/feed-health", response_model=dict, tags=["dashboard"])
+def get_feed_health(
+    service: DashboardService = Depends(get_dashboard_service),
     current_user=Depends(get_current_user),
 ):
-    """Get trading mode."""
-    return dashboard_service.get_mode()
+    """Market feed health — broker connection, stale-data state, last tick timestamp."""
+    return service.get_feed_health()

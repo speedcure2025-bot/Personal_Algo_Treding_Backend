@@ -1,5 +1,6 @@
 """Logging service - business logic for audit log endpoints."""
 
+import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -13,7 +14,7 @@ class LoggingService:
     def create_log_event(self, time_iso: datetime, level: str, strategy_id: Optional[str], message: str):
         """Create a normalized audit log event."""
         log = Log(
-            id=f"LOG-{datetime.now().strftime('%Y%m%d%H%M%S')}",
+            id=f"LOG-{uuid.uuid4().hex[:8].upper()}",
             time=time_iso,
             level=level,
             strategy_id=strategy_id,
