@@ -3,9 +3,9 @@
 from sqlalchemy.orm import Session
 
 from app.models.account_base import AccountBase
-from app.models.log import Log
 from app.models.risk_setting import RiskSetting
 from app.models.strategy import Strategy
+from app.services.logging_service import append_log
 
 
 class StrategiesService:
@@ -17,17 +17,8 @@ class StrategiesService:
     # ------------------------------------------------------------------
 
     def _push_log(self, level: str, strategy_id, message: str) -> None:
-        from datetime import timezone, datetime
-        import uuid
-        entry = Log(
-            id=f"LOG-{uuid.uuid4().hex[:8].upper()}",
-            level=level,
-            strategy_id=strategy_id,
-            message=message,
-            time=datetime.now(timezone.utc),
-        )
-        self.db.add(entry)
-        self.db.commit()
+        """Append an audit log entry (spec §10.2 — internal side effect only)."""
+        append_log(self.db, level, message, strategy_id=strategy_id)
 
     def _strategy_to_dict(self, s: Strategy) -> dict:
         return {
@@ -136,12 +127,12 @@ class StrategiesService:
         strategy.status = "paused"
         self.db.commit()
 
-        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" new signal entries paused.')
+        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" paused by operator.')
         return {
             "ok": True,
             "strategyId": strategy_id,
             "status": "paused",
-            "message": f'Strategy "{strategy.name}" new signal entries paused.',
+            "message": f'Strategy "{strategy.name}" paused by operator.',
         }
 
     # ------------------------------------------------------------------
@@ -156,12 +147,12 @@ class StrategiesService:
         strategy.status = "stopped"
         self.db.commit()
 
-        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" has been stopped.')
+        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" stopped by operator.')
         return {
             "ok": True,
             "strategyId": strategy_id,
             "status": "stopped",
-            "message": f'Strategy "{strategy.name}" has been stopped.',
+            "message": f'Strategy "{strategy.name}" stopped by operator.',
         }
 
     # ------------------------------------------------------------------
@@ -173,13 +164,14 @@ class StrategiesService:
         if not strategy or strategy.status != "error":
             return {"ok": True, "strategyId": strategy_id, "status": strategy.status if strategy else None, "message": "No-op."}
 
+        prev_error = strategy.error_message or "fault cleared"
         strategy.status = "stopped"
         strategy.error_message = None
         self.db.commit()
 
         self._push_log(
             "INFO", strategy_id,
-            f'Error acknowledged on "{strategy.name}". Status set to Stopped.',
+            f'Error acknowledged on "{strategy.name}" ({prev_error}). Status set to Stopped.',
         )
         return {
             "ok": True,
@@ -198,6 +190,7 @@ class StrategiesService:
         if not strategy or strategy.mode == next_mode:
             return {"ok": True, "strategyId": strategy_id, "mode": strategy.mode if strategy else None, "message": "No-op."}
 
+        old_mode = strategy.mode
         strategy.mode = next_mode
         self.db.commit()
 
@@ -208,7 +201,7 @@ class StrategiesService:
         level = "WARNING" if next_mode == "live" else "INFO"
         self._push_log(
             level, strategy_id,
-            f'Strategy "{strategy.name}" mode switched to {next_mode.upper()}.',
+            f'Strategy "{strategy.name}" trading mode switched from {old_mode.upper()} to {next_mode.upper()}.',
         )
         return {
             "ok": True,

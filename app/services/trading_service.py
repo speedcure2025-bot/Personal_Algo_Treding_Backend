@@ -16,6 +16,7 @@ from app.models.strategy import Strategy
 from app.models.trade import Trade
 from app.models.log import Log
 from app.models.risk_setting import RiskSetting
+from app.services.logging_service import append_log, seed_initial_logs
 
 # Module-level timestamp tracking the last time a live tick was processed.
 # Resets on server restart, which is acceptable for a Phase-1 simulation aid.
@@ -137,6 +138,8 @@ class TradingService:
 
         Each closed trade contributes its pnl at its exit_time.
         Returns at minimum the session-open anchor (09:15 → 0).
+        Consecutive points falling in the same minute replace the previous
+        point instead of appending a duplicate timestamp.
         """
         today = self._today_utc()
 
@@ -156,10 +159,12 @@ class TradingService:
         cumulative = 0.0
         for exit_time, pnl in trades:
             cumulative = round(cumulative + (pnl or 0.0), 2)
-            series.append({
-                "time": exit_time.astimezone(timezone.utc).strftime("%H:%M"),
-                "pnl": cumulative,
-            })
+            point_time = exit_time.astimezone(timezone.utc).strftime("%H:%M")
+            if series[-1]["time"] == point_time and len(series) > 1:
+                # Same minute as the previous point — replace, do not append.
+                series[-1]["pnl"] = cumulative
+            else:
+                series.append({"time": point_time, "pnl": cumulative})
 
         # Append current open-position unrealized PnL at current time if
         # there are any open positions (keeps the chart live during the session).
@@ -170,23 +175,18 @@ class TradingService:
                 else (p.avg_price - p.ltp) * p.qty
                 for p in positions
             )
-            series.append({
-                "time": datetime.now(timezone.utc).strftime("%H:%M"),
-                "pnl": round(cumulative + unrealized, 2),
-            })
+            now_minute = datetime.now(timezone.utc).strftime("%H:%M")
+            live_pnl = round(cumulative + unrealized, 2)
+            if series[-1]["time"] == now_minute and len(series) > 1:
+                series[-1]["pnl"] = live_pnl
+            else:
+                series.append({"time": now_minute, "pnl": live_pnl})
 
         return series
 
     def _push_log(self, level: str, strategy_id: Optional[str], message: str) -> None:
-        log = Log(
-            id=self._new_id("LOG"),
-            time=datetime.now(timezone.utc),
-            level=level,
-            strategy_id=strategy_id,
-            message=message,
-        )
-        self.db.add(log)
-        self.db.commit()
+        """Append an audit log entry (spec §10.2 — internal side effect only)."""
+        append_log(self.db, level, message, strategy_id=strategy_id)
 
     def _record_trade(
         self,
@@ -238,6 +238,9 @@ class TradingService:
         orders = self.db.query(Order).all()
         trades = self.db.query(Trade).all()
         risk_settings = self._ensure_risk_settings()
+        # Spec §10: seed the 10 initial audit entries when logs are empty
+        # (idempotent — never appends over existing audit history).
+        seed_initial_logs(self.db)
         logs = self.db.query(Log).order_by(Log.time.desc()).limit(200).all()
 
         # Recompute derived strategy fields before account roll-up.
@@ -320,6 +323,22 @@ class TradingService:
         risk = self._ensure_risk_settings()
         daily_loss_limit_breached = account.today_pnl <= -abs(risk.daily_loss_limit)
 
+        # Spec §10 logged-event catalog: daily loss breach stops all active
+        # strategies for the day and writes a single ERROR audit entry.
+        if daily_loss_limit_breached:
+            running = self.db.query(Strategy).filter(Strategy.status == "running").all()
+            for s in running:
+                s.status = "stopped"
+                s.loss_limit_stopped = True
+            if running:
+                self.db.commit()
+                self._push_log(
+                    "ERROR", None,
+                    f"Daily loss limit breached (₹{account.today_pnl:,.2f} vs "
+                    f"-₹{abs(risk.daily_loss_limit):,.2f} limit). "
+                    "All active strategies stopped for the day.",
+                )
+
         tick_counter = int(datetime.now(timezone.utc).timestamp())
 
         return {
@@ -354,6 +373,13 @@ class TradingService:
         account.broker_connected = not account.broker_connected
         self.db.commit()
         status = "restored" if account.broker_connected else "lost"
+        if account.broker_connected:
+            self._push_log("INFO", None, "Broker connection restored (Kite Connect OMS).")
+        else:
+            self._push_log(
+                "ERROR", None,
+                "Broker connection lost! Strategy Start controls locked until connection recovers.",
+            )
         return {
             "ok": True,
             "broker_connected": account.broker_connected,
@@ -411,9 +437,18 @@ class TradingService:
         strategies = self.db.query(Strategy).all()
         self._compute_account_fields(account, positions, strategies)
 
+        # Stop all active strategies for the day and audit the breach (§10).
+        running = self.db.query(Strategy).filter(Strategy.status == "running").all()
+        for s in running:
+            s.status = "stopped"
+            s.loss_limit_stopped = True
+        self.db.commit()
+
         self._push_log(
-            "WARNING", None,
-            f"Daily loss limit breached (simulated). todayPnl=₹{account.today_pnl:,.2f}",
+            "ERROR", None,
+            f"Daily loss limit breached (₹{account.today_pnl:,.2f} vs "
+            f"-₹{abs(risk.daily_loss_limit):,.2f} limit). "
+            "All active strategies stopped for the day.",
         )
 
         return {
@@ -470,7 +505,10 @@ class TradingService:
         risk.max_order_qty = 500
 
         self.db.commit()
-        self._push_log("INFO", None, "Simulation reset to initial seed state.")
+
+        # Spec §10: reset restores the initial seed state, which includes the
+        # 10 seed audit entries (replaces the previous single "reset" entry).
+        seed_initial_logs(self.db)
 
         return {"ok": True, "snapshot": self.get_initial_snapshot()}
 
@@ -535,12 +573,12 @@ class TradingService:
             }
         strategy.status = "paused"
         self.db.commit()
-        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" new signal entries paused.')
+        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" paused by operator.')
         return {
             "ok": True,
             "strategyId": strategy_id,
             "status": "paused",
-            "message": f'Strategy "{strategy.name}" new signal entries paused.',
+            "message": f'Strategy "{strategy.name}" paused by operator.',
         }
 
     def stop_strategy(self, strategy_id: str) -> dict:
@@ -549,12 +587,12 @@ class TradingService:
             return {"ok": True, "strategyId": strategy_id, "status": None, "message": "No-op."}
         strategy.status = "stopped"
         self.db.commit()
-        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" has been stopped.')
+        self._push_log("INFO", strategy_id, f'Strategy "{strategy.name}" stopped by operator.')
         return {
             "ok": True,
             "strategyId": strategy_id,
             "status": "stopped",
-            "message": f'Strategy "{strategy.name}" has been stopped.',
+            "message": f'Strategy "{strategy.name}" stopped by operator.',
         }
 
     def acknowledge_strategy_error(self, strategy_id: str) -> dict:
@@ -566,12 +604,13 @@ class TradingService:
                 "status": strategy.status if strategy else None,
                 "message": "No-op.",
             }
+        prev_error = strategy.error_message or "fault cleared"
         strategy.status = "stopped"
         strategy.error_message = None
         self.db.commit()
         self._push_log(
             "INFO", strategy_id,
-            f'Error acknowledged on "{strategy.name}". Status set to Stopped.',
+            f'Error acknowledged on "{strategy.name}" ({prev_error}). Status set to Stopped.',
         )
         return {
             "ok": True,
@@ -590,6 +629,7 @@ class TradingService:
                 "mode": strategy.mode if strategy else None,
                 "message": "No-op.",
             }
+        old_mode = strategy.mode
         strategy.mode = next_mode
         self.db.commit()
         all_strategies = self.db.query(Strategy).all()
@@ -597,7 +637,7 @@ class TradingService:
         level = "WARNING" if next_mode == "live" else "INFO"
         self._push_log(
             level, strategy_id,
-            f'Strategy "{strategy.name}" mode switched to {next_mode.upper()}.',
+            f'Strategy "{strategy.name}" trading mode switched from {old_mode.upper()} to {next_mode.upper()}.',
         )
         return {
             "ok": True,
@@ -775,7 +815,8 @@ class TradingService:
         self.db.commit()
         self._push_log(
             "INFO", order.strategy_id,
-            f"Cancelled open {order.type} order {order.id} for {order.symbol}.",
+            f"Cancelled open {order.type} order {order.id} "
+            f"({order.symbol} {order.side} {order.qty} qty @ ₹{order.price:,.2f}).",
         )
         return {
             "ok": True,
@@ -822,6 +863,11 @@ class TradingService:
             )
             self.db.add(rejected_order)
             self.db.commit()
+            self._push_log(
+                "WARNING", strategy_id,
+                f"Order {rejected_order.id} ({symbol} {side} {qty} qty) rejected: "
+                f"Qty limit (max {risk.max_order_qty}).",
+            )
             return {
                 "ok": False,
                 "orderId": rejected_order.id,
@@ -861,6 +907,11 @@ class TradingService:
                     )
                     self.db.add(rejected_order)
                     self.db.commit()
+                    self._push_log(
+                        "WARNING", strategy_id,
+                        f"Order {rejected_order.id} ({symbol} {side} {qty} qty) rejected: "
+                        f"Max open positions limit reached (max {risk.max_open_positions}).",
+                    )
                     return {
                         "ok": False,
                         "orderId": rejected_order.id,
@@ -920,8 +971,7 @@ class TradingService:
                 self.db.commit()
                 self._push_log(
                     "INFO", strategy_id,
-                    f"MARKET {side} order {order.id}: closed {close_qty} of "
-                    f"{symbol} @ ₹{price:,.2f}. Trade {trade.id}.",
+                    f"Order {order.id} executed: closed {close_qty} {symbol} @ ₹{price:,.2f}.",
                 )
             else:
                 # Entry order — open a new position.
@@ -940,8 +990,7 @@ class TradingService:
                 position_id = new_pos.id
                 self._push_log(
                     "INFO", strategy_id,
-                    f"MARKET {side} order {order.id}: opened position {new_pos.id} "
-                    f"in {symbol} @ ₹{price:,.2f}.",
+                    f"Order {order.id} executed: opened {side} {qty} {symbol} @ ₹{price:,.2f}.",
                 )
 
             order.status = "executed"
@@ -970,7 +1019,8 @@ class TradingService:
         # ------------------------------------------------------------------ #
         self._push_log(
             "INFO", strategy_id,
-            f"{order_type} {side} order {order.id} placed for {symbol} @ ₹{price:,.2f}.",
+            f"Placed open {order_type} order {order.id} "
+            f"({symbol} {side} {qty} qty @ ₹{price:,.2f}).",
         )
         return {
             "ok": True,
@@ -990,6 +1040,30 @@ class TradingService:
         risk.max_open_positions = settings.get("max_open_positions", risk.max_open_positions)
         risk.max_order_qty = settings.get("max_order_qty", risk.max_order_qty)
         self.db.commit()
+
+        # Spec §10 logged-event catalog: risk settings save writes an INFO
+        # audit entry, plus an ERROR entry if the new limit is already breached.
+        account = self._ensure_account()
+        today_pnl = account.today_pnl
+        if today_pnl <= -abs(risk.daily_loss_limit):
+            running = self.db.query(Strategy).filter(Strategy.status == "running").all()
+            for s in running:
+                s.status = "stopped"
+                s.loss_limit_stopped = True
+            self.db.commit()
+            self._push_log(
+                "ERROR", None,
+                f"Updated daily loss limit (₹{risk.daily_loss_limit:,.2f}) immediately breached "
+                f"by current P&L (₹{today_pnl:,.2f}). All strategies stopped.",
+            )
+
+        self._push_log(
+            "INFO", None,
+            f"Risk limits saved — Daily Loss: ₹{risk.daily_loss_limit:,.2f}, "
+            f"Max Strategy Capital: ₹{risk.max_capital_per_strategy:,.2f}, "
+            f"Max Open Positions: {risk.max_open_positions}, "
+            f"Max Order Qty: {risk.max_order_qty}.",
+        )
         return {
             "ok": True,
             "errors": {},

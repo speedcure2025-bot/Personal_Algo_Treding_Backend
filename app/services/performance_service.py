@@ -3,17 +3,35 @@
 import io
 import csv
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import List
 
 from sqlalchemy.orm import Session
 
 from app.models.trade import Trade
-from app.models.strategy import Strategy
 
 
 class PerformanceService:
     def __init__(self, db: Session):
         self.db = db
+
+    # ------------------------------------------------------------------
+    # helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _serialize_trade(t: Trade) -> dict:
+        return {
+            "id": t.id,
+            "strategyId": t.strategy_id,
+            "symbol": t.symbol,
+            "side": t.side,
+            "qty": t.qty,
+            "entryTime": t.entry_time.isoformat() if t.entry_time else None,
+            "entryPrice": t.entry_price,
+            "exitTime": t.exit_time.isoformat() if t.exit_time else None,
+            "exitPrice": t.exit_price,
+            "pnl": t.pnl,
+        }
 
     # ------------------------------------------------------------------
     # 8.1 GET /performance/trades
@@ -22,19 +40,22 @@ class PerformanceService:
     def get_trades(self, filters: dict) -> dict:
         query = self.db.query(Trade)
 
-        # Range preset overrides explicit dates
         range_id = filters.get("range_id") or filters.get("rangeId")
         reference_date_str = filters.get("reference_date") or filters.get("referenceDate")
 
         if range_id and range_id != "all":
-            ref = datetime.strptime(reference_date_str, "%Y-%m-%d") if reference_date_str else datetime.now(timezone.utc)
-            range_days = {"today": 0, "1w": 7, "1m": 30, "3m": 90, "1y": 365}
-            days = range_days.get(range_id)
-            if days is not None:
-                if range_id == "today":
-                    cutoff = ref.replace(hour=0, minute=0, second=0, microsecond=0)
-                else:
-                    cutoff = ref - timedelta(days=days)
+            if reference_date_str:
+                ref = datetime.strptime(reference_date_str, "%Y-%m-%d")
+            else:
+                ref = datetime.utcnow()
+
+            if range_id == "today":
+                cutoff = ref.replace(hour=0, minute=0, second=0, microsecond=0)
+            else:
+                days = {"1w": 7, "1m": 30, "3m": 90, "1y": 365}.get(range_id)
+                cutoff = ref - timedelta(days=days) if days is not None else None
+
+            if cutoff is not None:
                 query = query.filter(Trade.exit_time >= cutoff)
         else:
             start_date = filters.get("start_date") or filters.get("startDate")
@@ -44,9 +65,9 @@ class PerformanceService:
             if end_date:
                 query = query.filter(Trade.exit_time <= end_date)
 
-        if filters.get("strategy_id") or filters.get("strategyId"):
-            sid = filters.get("strategy_id") or filters.get("strategyId")
-            query = query.filter(Trade.strategy_id == sid)
+        strategy_id = filters.get("strategy_id") or filters.get("strategyId")
+        if strategy_id:
+            query = query.filter(Trade.strategy_id == strategy_id)
 
         if filters.get("symbol"):
             query = query.filter(Trade.symbol == filters["symbol"])
@@ -59,11 +80,12 @@ class PerformanceService:
 
         total = query.count()
         trades = query.order_by(Trade.exit_time.desc()).all()
+        trades_data = [self._serialize_trade(t) for t in trades]
 
         return {
             "ok": True,
-            "trades": trades,
-            "count": len(trades),
+            "trades": trades_data,
+            "count": len(trades_data),
             "total": total,
             "filtersApplied": filters,
         }
@@ -75,7 +97,7 @@ class PerformanceService:
     def export_trades_csv(self, filters: dict) -> str:
         """Return RFC-4180 CSV string of filtered trades."""
         result = self.get_trades(filters)
-        trades = result["trades"]
+        trades = result["trades"]  # list of dicts from _serialize_trade
 
         output = io.StringIO()
         writer = csv.writer(output, quoting=csv.QUOTE_MINIMAL)
@@ -83,12 +105,16 @@ class PerformanceService:
                          "entryTime", "entryPrice", "exitTime", "exitPrice", "pnl"])
         for t in trades:
             writer.writerow([
-                t.id, t.strategy_id, t.symbol, t.side, t.qty,
-                t.entry_time.isoformat() if t.entry_time else "",
-                t.entry_price,
-                t.exit_time.isoformat() if t.exit_time else "",
-                t.exit_price or "",
-                t.pnl or "",
+                t["id"],
+                t["strategyId"],
+                t["symbol"],
+                t["side"],
+                t["qty"],
+                t["entryTime"] or "",
+                t["entryPrice"],
+                t["exitTime"] or "",
+                t["exitPrice"] if t["exitPrice"] is not None else "",
+                t["pnl"] if t["pnl"] is not None else "",
             ])
         return output.getvalue()
 
@@ -98,23 +124,26 @@ class PerformanceService:
 
     def filter_trades_by_range(self, trades: List[dict], range_id: str, reference_date: str) -> dict:
         ref = datetime.strptime(reference_date, "%Y-%m-%d")
-        range_days = {"today": 0, "1w": 7, "1m": 30, "3m": 90, "1y": 365, "all": None}
-        days = range_days.get(range_id)
 
-        if days is None:
+        if range_id == "all":
             return {"trades": trades}
 
         if range_id == "today":
             cutoff = ref.replace(hour=0, minute=0, second=0, microsecond=0)
         else:
+            days = {"1w": 7, "1m": 30, "3m": 90, "1y": 365}.get(range_id)
+            if days is None:
+                return {"trades": trades}
             cutoff = ref - timedelta(days=days)
 
         filtered = []
         for t in trades:
-            entry = t.get("entry_time") or t.get("entryTime")
-            if isinstance(entry, str):
-                entry = datetime.fromisoformat(entry.replace("Z", "+00:00")).replace(tzinfo=None)
-            if entry and entry >= cutoff:
+            exit_val = t.get("exitTime") or t.get("exit_time")
+            if not exit_val:
+                continue
+            if isinstance(exit_val, str):
+                exit_val = datetime.fromisoformat(exit_val.replace("Z", "+00:00")).replace(tzinfo=None)
+            if exit_val >= cutoff:
                 filtered.append(t)
         return {"trades": filtered}
 
@@ -125,8 +154,8 @@ class PerformanceService:
     def calculate_position_pnl(self, position: dict) -> dict:
         side = position.get("side", "BUY")
         qty = float(position.get("qty", 0))
-        avg_price = float(position.get("avgPrice") or position.get("avg_price", 0))
-        ltp = float(position.get("ltp", 0))
+        avg_price = float(position.get("avgPrice") or position.get("avg_price") or 0)
+        ltp = float(position.get("ltp") or 0)
         pnl = (ltp - avg_price) * qty if side == "BUY" else (avg_price - ltp) * qty
         return {"pnl": round(pnl, 2)}
 
@@ -135,11 +164,12 @@ class PerformanceService:
     # ------------------------------------------------------------------
 
     def calculate_used_margin(self, positions: List[dict]) -> dict:
-        used = sum(
-            float(p.get("qty", 0)) * float(p.get("avgPrice") or p.get("avg_price", 0))
-            * float(p.get("marginRate") or p.get("margin_rate", 0.2))
-            for p in positions
-        )
+        used = 0.0
+        for p in positions:
+            qty = float(p.get("qty") or 0)
+            avg_price = float(p.get("avgPrice") or p.get("avg_price") or 0)
+            margin_rate = float(p.get("marginRate") or p.get("margin_rate") or 0)
+            used += qty * avg_price * margin_rate
         return {"usedMargin": round(used, 2)}
 
     # ------------------------------------------------------------------
@@ -153,39 +183,32 @@ class PerformanceService:
         trades: List[dict],
         reference_date: str,
     ) -> dict:
-        """
-        Per strategy:
-          todayPnl    = sum(trade.pnl) where exit_date == referenceDate
-                      + sum(unrealized pnl) for open positions of this strategy
-          tradesToday = count of completed trades on referenceDate
-        """
         result = []
         for s in strategies:
             sid = s.get("id") or s.get("strategyId")
 
-            # Realized from trades
+            # Completed trades for this strategy whose exitTime is on referenceDate
             day_trades = [
                 t for t in trades
                 if (t.get("strategyId") or t.get("strategy_id")) == sid
-                and t.get("exitTime") or t.get("exit_time")
-                and str(t.get("exitTime") or t.get("exit_time", "")).startswith(reference_date)
+                and str(t.get("exitTime") or t.get("exit_time") or "").startswith(reference_date)
             ]
-            realized = sum(float(t.get("pnl", 0) or 0) for t in day_trades)
+            realized = sum(float(t.get("pnl") or 0) for t in day_trades)
 
-            # Unrealized from open positions
+            # Unrealized P&L from open positions belonging to this strategy
             strat_positions = [
                 p for p in positions
                 if (p.get("strategyId") or p.get("strategy_id")) == sid
             ]
-            unrealized = sum(
-                (float(p.get("ltp", 0)) - float(p.get("avgPrice") or p.get("avg_price", 0)))
-                * float(p.get("qty", 0))
-                if p.get("side", "BUY") == "BUY"
-                else
-                (float(p.get("avgPrice") or p.get("avg_price", 0)) - float(p.get("ltp", 0)))
-                * float(p.get("qty", 0))
-                for p in strat_positions
-            )
+            unrealized = 0.0
+            for p in strat_positions:
+                qty = float(p.get("qty") or 0)
+                avg_price = float(p.get("avgPrice") or p.get("avg_price") or 0)
+                ltp = float(p.get("ltp") or 0)
+                if p.get("side", "BUY") == "BUY":
+                    unrealized += (ltp - avg_price) * qty
+                else:
+                    unrealized += (avg_price - ltp) * qty
 
             result.append({
                 "id": sid,
@@ -207,32 +230,26 @@ class PerformanceService:
         session_opening_capital: float,
         reference_date: str,
     ) -> dict:
-        """
-        Build equity curve and daily P&L bar data from pre-filtered trades.
-        """
-        # Today's realized PnL (from allTrades on referenceDate)
+        # Today's realized PnL from allTrades whose exitTime is on referenceDate
         today_realized = sum(
-            float(t.get("pnl", 0) or 0) for t in all_trades
-            if str(t.get("exitTime") or t.get("exit_time", "")).startswith(reference_date)
+            float(t.get("pnl") or 0) for t in all_trades
+            if str(t.get("exitTime") or t.get("exit_time") or "").startswith(reference_date)
         )
         current_realized_equity = round(session_opening_capital + today_realized, 2)
 
-        # Range net PnL
-        net_pnl = round(sum(float(t.get("pnl", 0) or 0) for t in range_trades), 2)
+        net_pnl = round(sum(float(t.get("pnl") or 0) for t in range_trades), 2)
         starting_equity = round(current_realized_equity - net_pnl, 2)
         ending_equity = current_realized_equity
 
-        # Build equity points: baseline anchor + one point per trade (sorted by exit time)
-        def _exit_dt(t):
-            raw = t.get("exitTime") or t.get("exit_time", "")
+        def _exit_dt(t: dict) -> datetime:
+            raw = t.get("exitTime") or t.get("exit_time") or ""
             try:
-                return datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).replace(tzinfo=None)
             except (ValueError, TypeError):
-                return datetime.min.replace(tzinfo=timezone.utc)
+                return datetime.min
 
         sorted_trades = sorted(range_trades, key=_exit_dt)
 
-        ref_dt = datetime.strptime(reference_date, "%Y-%m-%d")
         equity_points = [{
             "axisLabel": "09:15",
             "label": "Session Open (09:15)",
@@ -245,7 +262,7 @@ class PerformanceService:
         running_equity = session_opening_capital
         running_pnl = 0.0
         for t in sorted_trades:
-            pnl = float(t.get("pnl", 0) or 0)
+            pnl = float(t.get("pnl") or 0)
             running_equity = round(running_equity + pnl, 2)
             running_pnl = round(running_pnl + pnl, 2)
             exit_dt = _exit_dt(t)
@@ -266,16 +283,16 @@ class PerformanceService:
 
         pnl_bars = [p for p in equity_points if not p["isBaseline"]]
 
-        # Max drawdown
+        # Max peak-to-trough drawdown
         peak = session_opening_capital
         max_drawdown = 0.0
         for point in equity_points:
             eq = point["equity"]
             if eq > peak:
                 peak = eq
-            drawdown = eq - peak
-            if drawdown < max_drawdown:
-                max_drawdown = drawdown
+            dd = eq - peak
+            if dd < max_drawdown:
+                max_drawdown = dd
 
         return {
             "startingEquity": starting_equity,
@@ -296,7 +313,6 @@ class PerformanceService:
         strategies: List[dict],
         trades: List[dict],
     ) -> dict:
-        """Return array (not dict) of per-strategy performance stats."""
         stats = []
         for s in strategies:
             sid = s.get("id") or s.get("strategyId")
@@ -305,17 +321,17 @@ class PerformanceService:
                 if (t.get("strategyId") or t.get("strategy_id")) == sid
             ]
 
-            pnl_values = [float(t.get("pnl", 0) or 0) for t in strat_trades]
+            pnl_values = [float(t.get("pnl") or 0) for t in strat_trades]
             total_pnl = round(sum(pnl_values), 2)
+            trade_count = len(pnl_values)
 
             wins = [p for p in pnl_values if p > 0]
             losses = [p for p in pnl_values if p < 0]
-            trade_count = len(pnl_values)
-            win_rate = round((len(wins) / trade_count * 100), 1) if trade_count else 0.0
+            win_rate = round(len(wins) / trade_count * 100, 1) if trade_count else 0.0
             avg_win = round(sum(wins) / len(wins), 2) if wins else 0.0
             avg_loss = round(sum(losses) / len(losses), 2) if losses else 0.0
 
-            # Max drawdown over cumulative pnl series
+            # Max peak-to-trough drawdown over cumulative P&L series
             peak = 0.0
             max_drawdown = 0.0
             cumulative = 0.0
@@ -329,9 +345,9 @@ class PerformanceService:
 
             stats.append({
                 "strategyId": sid,
-                "strategyName": s.get("name") or s.get("strategyName", ""),
-                "mode": s.get("mode", "paper"),
-                "status": s.get("status", "stopped"),
+                "strategyName": s.get("name") or s.get("strategyName") or "",
+                "mode": s.get("mode") or "paper",
+                "status": s.get("status") or "stopped",
                 "totalPnl": total_pnl,
                 "trades": trade_count,
                 "winRate": win_rate,

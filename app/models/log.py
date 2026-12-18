@@ -1,7 +1,6 @@
 """Audit log model."""
 
-from sqlalchemy import func, Column, DateTime, Integer, String, Text
-import uuid
+from sqlalchemy import Column, DateTime, String, Text, func
 
 from app.db.base import Base
 
@@ -9,7 +8,11 @@ from app.db.base import Base
 class Log(Base):
     __tablename__ = "logs"
 
-    id = Column(String, primary_key=True, default=lambda: f"LOG-{uuid.uuid4().hex[:4].upper()}")
+    # Sequential ids (LOG-1001, LOG-1002, ...) are always assigned explicitly
+    # by the logging service — there is deliberately no uuid-style fallback
+    # default, so an insert without an explicit id fails loudly instead of
+    # silently violating the spec's id format.
+    id = Column(String, primary_key=True)
     time = Column(DateTime(timezone=True), nullable=False)
     level = Column(String, nullable=False)  # INFO | WARNING | ERROR
     strategy_id = Column(String, index=True, nullable=True)

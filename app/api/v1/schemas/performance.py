@@ -2,25 +2,27 @@
 
 from datetime import datetime
 from typing import List, Optional
-from pydantic import BaseModel
-
-from app.api.v1.schemas.trading import TradeSchema as TradeBase
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TradeFilterRequest(BaseModel):
-    start_date: Optional[datetime] = None
-    end_date: Optional[datetime] = None
-    range_id: Optional[str] = None          # today | 1w | 1m | 3m | 1y | all
-    reference_date: Optional[str] = None
-    strategy_id: Optional[str] = None
+    model_config = ConfigDict(populate_by_name=True)
+
+    start_date: Optional[datetime] = Field(None, alias="startDate")
+    end_date: Optional[datetime] = Field(None, alias="endDate")
+    range_id: Optional[str] = Field(None, alias="rangeId")       # today | 1w | 1m | 3m | 1y | all
+    reference_date: Optional[str] = Field(None, alias="referenceDate")
+    strategy_id: Optional[str] = Field(None, alias="strategyId")
     symbol: Optional[str] = None
-    pnl_outcome: str = "all"               # all | profit | loss
+    pnl_outcome: str = Field("all", alias="pnlOutcome")           # all | profit | loss
 
 
 class FilterTradesByRangeRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     trades: List[dict]
-    range_id: str                           # today | 1w | 1m | 3m | 1y | all
-    reference_date: str
+    range_id: str = Field(..., alias="rangeId")                   # today | 1w | 1m | 3m | 1y | all
+    reference_date: str = Field(..., alias="referenceDate")
 
 
 class PositionPnLRequest(BaseModel):
@@ -32,18 +34,22 @@ class UsedMarginRequest(BaseModel):
 
 
 class StrategyIntradayMetricsRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     strategies: List[dict]
     positions: List[dict]
     trades: List[dict]
-    reference_date: str
+    reference_date: str = Field(..., alias="referenceDate")
 
 
 class PerformanceChartDataRequest(BaseModel):
-    all_trades: List[dict]
-    range_trades: List[dict]
-    range_id: str
-    session_opening_capital: float
-    reference_date: str
+    model_config = ConfigDict(populate_by_name=True)
+
+    all_trades: List[dict] = Field(..., alias="allTrades")
+    range_trades: List[dict] = Field(..., alias="rangeTrades")
+    range_id: str = Field(..., alias="rangeId")
+    session_opening_capital: float = Field(..., alias="sessionOpeningCapital")
+    reference_date: str = Field(..., alias="referenceDate")
 
 
 class StrategyPerformanceStatsRequest(BaseModel):

@@ -2,15 +2,12 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.account_base import AccountBase
 from app.models.log import Log
 from app.models.position import Position
-from app.models.risk_setting import RiskSetting
 from app.models.strategy import Strategy
-from app.models.trade import Trade
 from app.services.trading_service import TradingService
 
 
@@ -38,11 +35,20 @@ class DashboardService:
         running_count = sum(1 for s in strategies if s.status == "running")
 
         return {
-            "account": account,
-            "positionsCount": len(positions),
-            "strategiesCount": len(strategies),
-            "runningStrategiesCount": running_count,
-            "simulatedClockIso": datetime.now(timezone.utc),
+            "account": {
+                "capital": account.capital,
+                "used_margin": account.used_margin,
+                "available_margin": account.available_margin,
+                "today_pnl": account.today_pnl,
+                "mode": account.mode,
+                "broker_connected": account.broker_connected,
+                "broker_name": account.broker_name,
+                "market_open": account.market_open,
+            },
+            "positions_count": len(positions),
+            "strategies_count": len(strategies),
+            "running_strategies_count": running_count,
+            "simulated_clock_iso": datetime.now(timezone.utc),
         }
 
     # ------------------------------------------------------------------
@@ -62,11 +68,22 @@ class DashboardService:
         self._trading._compute_account_fields(account, positions, strategies)
 
         intraday_series = self._trading._build_intraday_series()
+        today_pnl = round(account.today_pnl, 2)
+
+        # Spec rule: the last point must match account.todayPnl exactly. The
+        # trade/position-derived series can lag (e.g. simulated loss-breach
+        # writes strategy PnL directly), so reconcile the trailing point.
+        if intraday_series and intraday_series[-1]["pnl"] != today_pnl:
+            now_minute = datetime.now(timezone.utc).strftime("%H:%M")
+            if intraday_series[-1]["time"] == now_minute and len(intraday_series) > 1:
+                intraday_series[-1]["pnl"] = today_pnl
+            else:
+                intraday_series.append({"time": now_minute, "pnl": today_pnl})
 
         return {
-            "intradaySeries": intraday_series,
-            "todayPnl": account.today_pnl,
-            "simulatedClockIso": datetime.now(timezone.utc),
+            "intraday_series": intraday_series,
+            "today_pnl": account.today_pnl,
+            "simulated_clock_iso": datetime.now(timezone.utc),
         }
 
     # ------------------------------------------------------------------
@@ -86,7 +103,7 @@ class DashboardService:
                     "id": s.id,
                     "name": s.name,
                     "status": s.status,
-                    "todayPnl": s.today_pnl,
+                    "today_pnl": s.today_pnl,
                     "mode": s.mode,
                 }
                 for s in strategies
@@ -125,21 +142,21 @@ class DashboardService:
         max_strat_cap_pct = round(min(100.0, (highest_cap / max_cap_per_strategy) * 100), 2)
 
         return {
-            "todayPnl": account.today_pnl,
-            "accountCapital": account_capital,
-            "positionsCount": len(positions),
-            "strategiesCount": len(strategies),
-            "riskSettings": {
-                "dailyLossLimit": risk.daily_loss_limit,
-                "maxCapitalPerStrategy": risk.max_capital_per_strategy,
-                "maxOpenPositions": risk.max_open_positions,
-                "maxOrderQty": risk.max_order_qty,
+            "today_pnl": account.today_pnl,
+            "account_capital": account_capital,
+            "positions_count": len(positions),
+            "strategies_count": len(strategies),
+            "risk_settings": {
+                "daily_loss_limit": risk.daily_loss_limit,
+                "max_capital_per_strategy": risk.max_capital_per_strategy,
+                "max_open_positions": risk.max_open_positions,
+                "max_order_qty": risk.max_order_qty,
             },
-            "dailyLossLimitBreached": daily_loss_limit_breached,
-            "dailyLossPct": daily_loss_pct,
-            "openPosPct": open_pos_pct,
-            "totalAllocatedPct": total_allocated_pct,
-            "maxStratCapPct": max_strat_cap_pct,
+            "daily_loss_limit_breached": daily_loss_limit_breached,
+            "daily_loss_pct": daily_loss_pct,
+            "open_pos_pct": open_pos_pct,
+            "total_allocated_pct": total_allocated_pct,
+            "max_strat_cap_pct": max_strat_cap_pct,
         }
 
     # ------------------------------------------------------------------
@@ -149,7 +166,22 @@ class DashboardService:
     def get_positions(self) -> dict:
         positions = self.db.query(Position).all()
         return {
-            "positions": positions,
+            "positions": [
+                {
+                    "id": p.id,
+                    "symbol": p.symbol,
+                    "strategy_id": p.strategy_id,
+                    "side": p.side,
+                    "qty": p.qty,
+                    "avg_price": p.avg_price,
+                    "ltp": p.ltp,
+                    "entry_time": p.entry_time,
+                    "tick_size": p.tick_size,
+                    "volatility": p.volatility,
+                    "margin_rate": p.margin_rate,
+                }
+                for p in positions
+            ],
             "count": len(positions),
         }
 
@@ -158,8 +190,24 @@ class DashboardService:
     # ------------------------------------------------------------------
 
     def get_latest_alerts(self) -> dict:
-        logs = self.db.query(Log).order_by(Log.time.desc()).limit(5).all()
-        return {"logs": logs}
+        logs = (
+            self.db.query(Log)
+            .order_by(Log.time.desc(), Log.created_at.desc())
+            .limit(5)
+            .all()
+        )
+        return {
+            "logs": [
+                {
+                    "id": lg.id,
+                    "time": lg.time,
+                    "level": lg.level,
+                    "strategy_id": lg.strategy_id,
+                    "message": lg.message,
+                }
+                for lg in logs
+            ]
+        }
 
     # ------------------------------------------------------------------
     # 9.7 GET /dashboard/feed-health
@@ -172,8 +220,15 @@ class DashboardService:
         now = datetime.now(timezone.utc)
         last_tick = _last_live_tick_time
 
-        if last_tick:
-            elapsed_ms = int((now - last_tick).total_seconds() * 1000)
+        # Staleness mirrors the tick engine: no fresh ticks while the broker is
+        # disconnected or the feed is paused, plus the 5-second freshness window.
+        elapsed_ms = (
+            int((now - last_tick).total_seconds() * 1000) if last_tick else None
+        )
+        if not account.broker_connected or feed_paused:
+            is_stale = True
+            stale_seconds = (elapsed_ms // 1000) if elapsed_ms is not None else 0
+        elif elapsed_ms is not None:
             is_stale = elapsed_ms >= 5000
             stale_seconds = elapsed_ms // 1000
         else:
@@ -181,12 +236,12 @@ class DashboardService:
             stale_seconds = 0
 
         return {
-            "brokerConnected": account.broker_connected,
-            "marketOpen": account.market_open,
-            "feedPaused": feed_paused,
-            "isStaleData": is_stale,
-            "staleSeconds": stale_seconds,
-            "lastTickAt": last_tick.isoformat() if last_tick else None,
+            "broker_connected": account.broker_connected,
+            "market_open": account.market_open,
+            "feed_paused": feed_paused,
+            "is_stale_data": is_stale,
+            "stale_seconds": stale_seconds,
+            "last_tick_at": last_tick,
         }
 
     # ------------------------------------------------------------------

@@ -46,10 +46,9 @@ backend/
 | Risk Management | `/api/v1/risk` | settings, validation (daily-loss, positions, order, capital), metrics |
 | Performance & Trade Log | `/api/v1/performance` | trades, filters, analytics (pnl, margin, chart, stats) |
 | Dashboard & Market Overview | `/api/v1/dashboard` | summary, intraday-pnl, strategies, risk-summary, positions, alerts, mode |
-| Audit & Operational Logs | `/api/v1/logs` | get logs, create log event |
-| Kill Switch | `/api/v1/kill-switch` | execute, banner, dialog open/close/dismiss |
+| Audit & Operational Logs | `/api/v1/logs` | list logs with filters (level, strategyId, time range, text search); log creation is internal-only |
+| Kill Switch | `/api/v1/kill-switch` | execute |
 | Simulation & Tick Engine | `/api/v1/simulation` | tick, mark-to-market, clock advance, broker/feed toggle, reset |
-| Utility / Shared Services | `/api/v1/utils` | log-event, format-currency/pnl/time, export-csv, pnl/margin, toast |
 
 ## Getting Started
 

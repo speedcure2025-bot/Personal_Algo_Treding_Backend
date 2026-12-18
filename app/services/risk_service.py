@@ -1,14 +1,12 @@
 """Risk management service - business logic for risk endpoints."""
 
-import uuid
-from datetime import datetime, timezone
 from typing import List, Optional
 
 from app.models.account_base import AccountBase
-from app.models.log import Log
 from app.models.position import Position
 from app.models.risk_setting import RiskSetting
 from app.models.strategy import Strategy
+from app.services.logging_service import append_log
 
 
 class RiskService:
@@ -20,15 +18,8 @@ class RiskService:
     # ------------------------------------------------------------------
 
     def _append_log(self, level: str, message: str, strategy_id: Optional[str] = None):
-        """Write an audit log entry."""
-        log = Log(
-            id=f"LOG-{uuid.uuid4().hex[:8].upper()}",
-            time=datetime.now(timezone.utc),
-            level=level,
-            strategy_id=strategy_id,
-            message=message,
-        )
-        self.db.add(log)
+        """Write an audit log entry (spec §10.2 — internal side effect only)."""
+        append_log(self.db, level, message, strategy_id=strategy_id)
 
     def _get_account(self) -> Optional[AccountBase]:
         return self.db.query(AccountBase).first()
@@ -148,9 +139,8 @@ class RiskService:
             self._append_log(
                 level="ERROR",
                 message=(
-                    f"Daily loss limit breached on settings save. "
-                    f"todayPnl=₹{today_pnl:,.2f}, limit=₹{daily_loss:,.2f}. "
-                    f"All running strategies stopped."
+                    f"Updated daily loss limit (₹{daily_loss:,.2f}) immediately breached "
+                    f"by current P&L (₹{today_pnl:,.2f}). All strategies stopped."
                 ),
             )
 
@@ -158,11 +148,10 @@ class RiskService:
         self._append_log(
             level="INFO",
             message=(
-                f"Risk settings updated — "
-                f"dailyLossLimit=₹{daily_loss:,.2f}, "
-                f"maxCapitalPerStrategy=₹{max_cap:,.2f}, "
-                f"maxOpenPositions={max_pos}, "
-                f"maxOrderQty={max_qty}."
+                f"Risk limits saved — Daily Loss: ₹{daily_loss:,.2f}, "
+                f"Max Strategy Capital: ₹{max_cap:,.2f}, "
+                f"Max Open Positions: {max_pos}, "
+                f"Max Order Qty: {max_qty}."
             ),
         )
 

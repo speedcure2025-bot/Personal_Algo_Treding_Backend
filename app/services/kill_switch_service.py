@@ -9,11 +9,11 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
-from app.models.log import Log
 from app.models.order import Order
 from app.models.position import Position
 from app.models.strategy import Strategy
 from app.models.trade import Trade
+from app.services.logging_service import append_log
 
 
 class KillSwitchService:
@@ -28,15 +28,8 @@ class KillSwitchService:
         return f"{prefix}-{uuid.uuid4().hex[:8].upper()}"
 
     def _push_log(self, level: str, strategy_id: str, message: str) -> None:
-        log = Log(
-            id=self._new_id("LOG"),
-            time=datetime.now(timezone.utc),
-            level=level,
-            strategy_id=strategy_id,
-            message=message,
-        )
-        self.db.add(log)
-        self.db.commit()
+        """Append an audit log entry (spec §10.2 — internal side effect only)."""
+        append_log(self.db, level, message, strategy_id=strategy_id)
 
     def _record_trade(
         self,

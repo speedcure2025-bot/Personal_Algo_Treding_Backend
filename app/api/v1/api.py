@@ -16,7 +16,6 @@ from app.api.v1.endpoints import (
     logs,
     kill_switch,
     simulation,
-    utils,
 )
 
 api_router = APIRouter()
@@ -65,6 +64,5 @@ api_router.include_router(
 api_router.include_router(
     simulation.router, prefix="/simulation", tags=["simulation"]
 )
-
-# Utility / Shared Services
-api_router.include_router(utils.router, prefix="/utils", tags=["utils"])
+# NOTE: Section 13 (Utility / Shared Services) items are all client-side only
+# per spec — none of them are exposed as backend endpoints.
